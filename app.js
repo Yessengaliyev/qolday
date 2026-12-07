@@ -1,0 +1,717 @@
+// Qolday — переводчик казахского жестового языка (PWA).
+// Камера → MediaPipe Hand Landmarker (21 точка) → признаки → kNN по записанным образцам.
+import { STRINGS, ALPHABET, PHRASES } from './i18n.js';
+
+const MP_VER = '0.10.14';
+const MP_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VER}`;
+const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+
+/* =========================================================
+   Язык интерфейса
+   ========================================================= */
+let lang = localStorage.getItem('qolday_lang') || 'kk';
+const t = (k) => STRINGS[lang][k] ?? STRINGS.ru[k] ?? k;
+
+function applyLang() {
+  document.documentElement.lang = lang;
+  $$('[data-i18n]').forEach((el) => { el.innerHTML = t(el.dataset.i18n); });
+  $$('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
+  $$('[data-i18n-aria]').forEach((el) => { el.setAttribute('aria-label', t(el.dataset.i18nAria)); });
+  $$('.lang button').forEach((b) => b.classList.toggle('on', b.dataset.lang === lang));
+  $('#signText').dataset.empty = t('talk.empty');
+  $('#heardText').dataset.empty = t('talk.heardEmpty');
+  $('#srLang').value = lang === 'kk' ? 'kk-KZ' : 'ru-RU';
+  Phrases.render();
+  Cam.refreshMsg();
+  updateMicLabel();
+}
+$$('.lang button').forEach((b) => b.addEventListener('click', () => {
+  lang = b.dataset.lang;
+  localStorage.setItem('qolday_lang', lang);
+  applyLang();
+}));
+
+function toast(msg, ms = 2200) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.hidden = true; }, ms);
+}
+
+/* =========================================================
+   Голос
+   ========================================================= */
+function speak(text, langHint) {
+  if (!('speechSynthesis' in window) || !text.trim()) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  const isKk = langHint ? langHint === 'kk' : /[әғқңөұүһі]/i.test(text) || lang === 'kk';
+  const voices = speechSynthesis.getVoices();
+  const v = (isKk && voices.find((x) => x.lang.toLowerCase().startsWith('kk'))) ||
+    voices.find((x) => x.lang.toLowerCase().startsWith('ru'));
+  if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = isKk ? 'kk-KZ' : 'ru-RU'; }
+  u.rate = 0.95;
+  speechSynthesis.speak(u);
+}
+if ('speechSynthesis' in window) speechSynthesis.getVoices();
+
+/* =========================================================
+   Модель: образцы жестов + kNN
+   ========================================================= */
+const Model = {
+  KEY: 'qolday_dataset_v1',
+  data: {},          // label -> [[63 числа], ...]
+  thr: 0.9,          // максимальное расстояние до ближайшего образца
+  load() {
+    try { this.data = JSON.parse(localStorage.getItem(this.KEY)) || {}; } catch { this.data = {}; }
+    this.calibrate();
+  },
+  save() {
+    localStorage.setItem(this.KEY, JSON.stringify(this.data));
+    this.calibrate();
+  },
+  labels() { return Object.keys(this.data).filter((k) => this.data[k].length); },
+  count(l) { return (this.data[l] || []).length; },
+  total() { return this.labels().reduce((s, l) => s + this.count(l), 0); },
+  add(label, feats) { (this.data[label] ||= []).push(...feats); this.save(); },
+  remove(label) { delete this.data[label]; this.save(); },
+  ready() { return this.labels().length >= 1; },
+  // порог по разбросу внутри классов: медиана расстояния до ближайшего соседа своего класса × 4
+  calibrate() {
+    const d = [];
+    for (const l of this.labels()) {
+      const s = this.data[l];
+      for (let i = 0; i < s.length; i += 3) {
+        let best = Infinity;
+        for (let j = 0; j < s.length; j++) if (j !== i) best = Math.min(best, dist(s[i], s[j]));
+        if (best < Infinity) d.push(best);
+      }
+    }
+    if (d.length < 5) { this.thr = 0.9; return; }
+    d.sort((a, b) => a - b);
+    this.thr = Math.min(1.4, Math.max(0.35, d[Math.floor(d.length / 2)] * 4));
+  },
+  predict(f) {
+    const all = [];
+    for (const l of this.labels()) for (const s of this.data[l]) all.push([dist(f, s), l]);
+    if (!all.length) return null;
+    all.sort((a, b) => a[0] - b[0]);
+    if (all[0][0] > this.thr) return { label: null, conf: 0 };
+    const k = Math.min(7, all.length);
+    const votes = {};
+    for (let i = 0; i < k; i++) {
+      if (all[i][0] > this.thr * 1.3) break;
+      votes[all[i][1]] = (votes[all[i][1]] || 0) + 1 / (1 + all[i][0] * 4);
+    }
+    const ranked = Object.entries(votes).sort((a, b) => b[1] - a[1]);
+    const sum = ranked.reduce((s, x) => s + x[1], 0);
+    const conf = ranked[0][1] / sum;
+    return conf >= 0.6 ? { label: ranked[0][0], conf } : { label: null, conf };
+  },
+  // образец «посередине» класса — рисуем как подсказку
+  medoid(label) {
+    const s = this.data[label];
+    if (!s?.length) return null;
+    let best = s[0], bestD = Infinity;
+    const step = Math.max(1, Math.floor(s.length / 30));
+    for (let i = 0; i < s.length; i += step) {
+      let sum = 0;
+      for (let j = 0; j < s.length; j += step) sum += dist(s[i], s[j]);
+      if (sum < bestD) { bestD = sum; best = s[i]; }
+    }
+    return best;
+  },
+};
+
+function dist(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) {
+    const w = i % 3 === 2 ? 0.5 : 1; // глубина (z) у MediaPipe шумная — вес меньше
+    const d = (a[i] - b[i]) * w;
+    s += d * d;
+  }
+  return Math.sqrt(s);
+}
+
+// Признаки: точки относительно запястья, нормированы на размер ладони, левая рука зеркалится в правую
+function features(lm, handedness, aspect) {
+  const w = lm[0];
+  let pts = lm.map((p) => [(p.x - w.x) * aspect, p.y - w.y, p.z - w.z]);
+  if (handedness === 'Left') pts = pts.map((p) => [-p[0], p[1], p[2]]);
+  const s = Math.hypot(pts[9][0], pts[9][1], pts[9][2]) || 1;
+  return pts.flatMap((p) => p.map((v) => Math.round((v / s) * 1000) / 1000));
+}
+
+const BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [0, 17], [17, 18], [18, 19], [19, 20]];
+
+/* =========================================================
+   Камера (одна на всё приложение, переносится между разделами)
+   ========================================================= */
+const Cam = {
+  stage: null, video: null, canvas: null, ctx: null, stream: null,
+  landmarker: null, loading: null, running: false, facing: 'user',
+  onFrame: null, lastT: -1, msgKey: 'cam.start', buf: [],
+
+  init() {
+    const node = $('#camTpl').content.firstElementChild.cloneNode(true);
+    this.stage = node;
+    this.video = $('video', node);
+    this.canvas = $('canvas', node);
+    this.ctx = this.canvas.getContext('2d');
+    $('[data-cam-start]', node).addEventListener('click', () => this.start());
+    $('[data-cam-switch]', node).addEventListener('click', () => {
+      this.facing = this.facing === 'user' ? 'environment' : 'user';
+      this.stop(); this.start();
+    });
+  },
+  attach(slot, onFrame) {
+    slot.appendChild(this.stage);
+    this.onFrame = onFrame;
+    this.buf = [];
+    applyLangTo(this.stage);
+  },
+  refreshMsg() {
+    if (!this.stage) return;
+    applyLangTo(this.stage);
+    $('.stage-msg', this.stage).textContent = this.msgKey === 'cam.start' ? '' : t(this.msgKey);
+  },
+  setMsg(k, showBtn) {
+    this.msgKey = k;
+    $('[data-cam-start]', this.stage).hidden = !showBtn;
+    this.refreshMsg();
+  },
+  async loadModel() {
+    if (this.landmarker) return this.landmarker;
+    if (!this.loading) {
+      this.loading = (async () => {
+        const { FilesetResolver, HandLandmarker } = await import(`${MP_URL}/vision_bundle.mjs`);
+        const fs = await FilesetResolver.forVisionTasks(`${MP_URL}/wasm`);
+        const opts = (delegate) => ({
+          baseOptions: { modelAssetPath: MODEL_URL, delegate },
+          runningMode: 'VIDEO', numHands: 1,
+          minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+        });
+        try { this.landmarker = await HandLandmarker.createFromOptions(fs, opts('GPU')); }
+        catch { this.landmarker = await HandLandmarker.createFromOptions(fs, opts('CPU')); }
+        return this.landmarker;
+      })();
+    }
+    return this.loading;
+  },
+  async start() {
+    if (this.running) return;
+    this.setMsg('cam.loading', false);
+    try {
+      const [stream] = await Promise.all([
+        navigator.mediaDevices.getUserMedia({ video: { facingMode: this.facing, width: { ideal: 960 }, height: { ideal: 720 } }, audio: false }),
+        this.loadModel(),
+      ]);
+      this.stream = stream;
+      this.video.srcObject = stream;
+      await this.video.play();
+      this.stage.classList.toggle('mirror', this.facing === 'user');
+      this.stage.classList.add('live');
+      this.running = true;
+      this.loop();
+    } catch (e) {
+      console.error(e);
+      const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+      this.setMsg(denied ? 'cam.denied' : 'cam.loading', true);
+      if (!denied) $('.stage-msg', this.stage).textContent = String(e.message || e);
+    }
+  },
+  stop() {
+    this.running = false;
+    this.stream?.getTracks().forEach((tr) => tr.stop());
+    this.stream = null;
+    this.stage?.classList.remove('live');
+    this.setMsg('cam.start', true);
+    $('.pred', this.stage).hidden = true;
+  },
+  loop() {
+    if (!this.running) return;
+    requestAnimationFrame(() => this.loop());
+    const v = this.video;
+    if (v.readyState < 2 || v.currentTime === this.lastT) return;
+    this.lastT = v.currentTime;
+    if (this.canvas.width !== v.videoWidth) { this.canvas.width = v.videoWidth; this.canvas.height = v.videoHeight; }
+    const res = this.landmarker.detectForVideo(v, performance.now());
+    const lm = res.landmarks?.[0];
+    this.draw(lm);
+    let frame = { hand: false, label: null, conf: 0, feat: null };
+    if (lm) {
+      const hd = res.handedness?.[0]?.[0]?.categoryName;
+      const feat = features(lm, hd, v.videoWidth / v.videoHeight);
+      const p = Model.predict(feat);
+      frame = { hand: true, feat, raw: p?.label ?? null, conf: p?.conf ?? 0 };
+    }
+    // сглаживание: метка засчитывается, если держится в 5 из 7 последних кадров
+    this.buf.push(frame.hand ? frame.raw : undefined);
+    if (this.buf.length > 7) this.buf.shift();
+    const cnt = {};
+    this.buf.forEach((x) => { if (x) cnt[x] = (cnt[x] || 0) + 1; });
+    const top = Object.entries(cnt).sort((a, b) => b[1] - a[1])[0];
+    frame.label = top && top[1] >= 5 ? top[0] : null;
+    this.onFrame?.(frame);
+  },
+  draw(lm) {
+    const { ctx, canvas } = this;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!lm) return;
+    const W = canvas.width, H = canvas.height;
+    ctx.lineWidth = Math.max(3, W / 220);
+    ctx.strokeStyle = 'rgba(46,196,220,.9)';
+    ctx.lineCap = 'round';
+    for (const [a, b] of BONES) {
+      ctx.beginPath();
+      ctx.moveTo(lm[a].x * W, lm[a].y * H);
+      ctx.lineTo(lm[b].x * W, lm[b].y * H);
+      ctx.stroke();
+    }
+    for (const [i, p] of lm.entries()) {
+      ctx.beginPath();
+      ctx.arc(p.x * W, p.y * H, i % 4 === 0 ? W / 110 : W / 150, 0, Math.PI * 2);
+      ctx.fillStyle = i % 4 === 0 && i ? '#FFC93C' : '#F4F7F8';
+      ctx.fill();
+    }
+  },
+  // кружок с текущей меткой и прогрессом удержания
+  showPred(label, progress, noHand) {
+    const el = $('.pred', this.stage);
+    el.hidden = false;
+    el.classList.toggle('none', !label);
+    $('.pred-label', el).textContent = label || t(noHand ? 'cam.noHand' : 'cam.unknown');
+    $('.ring', el).style.strokeDashoffset = String(119.4 * (1 - Math.min(1, progress || 0)));
+  },
+};
+
+function applyLangTo(root) {
+  $$('[data-i18n]', root).forEach((el) => { el.innerHTML = t(el.dataset.i18n); });
+  $$('[data-i18n-aria]', root).forEach((el) => { el.setAttribute('aria-label', t(el.dataset.i18nAria)); });
+}
+
+/* =========================================================
+   Разговор
+   ========================================================= */
+const Talk = {
+  text: '', HOLD: 650, stable: null, since: 0, committed: null, lastHand: 0, spaced: true,
+  enter() {
+    Cam.attach($('[data-slot="talk"]'), (f) => this.frame(f));
+    $('.panel-signer .model-warn').hidden = Model.ready();
+    this.render();
+  },
+  frame(f) {
+    const now = performance.now();
+    if (!f.hand) {
+      if (!this.spaced && this.text && now - this.lastHand > 1300) {
+        if (!this.text.endsWith(' ')) this.text += ' ';
+        this.spaced = true;
+        this.render();
+      }
+      this.stable = null; this.committed = null;
+      Cam.showPred(null, 0, true);
+      return;
+    }
+    this.lastHand = now;
+    if (f.label !== this.stable) { this.stable = f.label; this.since = now; }
+    if (!f.label) { this.committed = null; Cam.showPred(null, 0, false); return; }
+    const prog = f.label === this.committed ? 1 : (now - this.since) / this.HOLD;
+    Cam.showPred(f.label, prog);
+    if (f.label !== this.committed && prog >= 1) {
+      this.commit(f.label);
+      this.committed = f.label;
+    }
+  },
+  commit(label) {
+    if (label.length > 1) { // целое слово
+      if (this.text && !this.text.endsWith(' ')) this.text += ' ';
+      this.text += label + ' ';
+    } else {
+      this.text += label.toLowerCase();
+    }
+    this.spaced = false;
+    navigator.vibrate?.(25);
+    this.render();
+  },
+  render() {
+    const el = $('#signText');
+    el.textContent = '';
+    if (!this.text) return;
+    const s = this.text;
+    el.append(document.createTextNode(s.charAt(0).toUpperCase() + s.slice(1)));
+    const c = document.createElement('span'); c.className = 'caret'; el.append(c);
+  },
+};
+$('#speakBtn').addEventListener('click', () => speak(Talk.text));
+$('#spaceBtn').addEventListener('click', () => { Talk.text += ' '; Talk.spaced = true; Talk.render(); });
+$('#backBtn').addEventListener('click', () => { Talk.text = Talk.text.slice(0, -1); Talk.render(); });
+$('#clearBtn').addEventListener('click', () => { Talk.text = ''; Talk.render(); });
+$('#flipChk').addEventListener('change', (e) => $('#hearingPanel').classList.toggle('flip', e.target.checked));
+
+// распознавание речи слышащего
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, listening = false, finalText = '';
+function updateMicLabel() {
+  const b = $('#micBtn');
+  b.classList.toggle('on', listening);
+  $('span', b).textContent = t(listening ? 'talk.micStop' : 'talk.mic');
+}
+function renderHeard(interim = '') {
+  const el = $('#heardText');
+  el.textContent = finalText;
+  if (interim) { const s = document.createElement('span'); s.className = 'interim'; s.textContent = interim; el.append(s); }
+  el.scrollTop = el.scrollHeight;
+}
+$('#micBtn').addEventListener('click', () => {
+  if (!SR) { toast(t('talk.noSR'), 4000); return; }
+  if (listening) { listening = false; rec?.stop(); updateMicLabel(); return; }
+  rec = new SR();
+  rec.lang = $('#srLang').value;
+  rec.continuous = true;
+  rec.interimResults = true;
+  finalText = '';
+  rec.onresult = (e) => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) finalText += r[0].transcript.trim() + '. ';
+      else interim += r[0].transcript;
+    }
+    renderHeard(interim);
+  };
+  rec.onerror = (e) => { if (e.error === 'not-allowed') { listening = false; updateMicLabel(); toast(t('cam.denied')); } };
+  rec.onend = () => { if (listening) { try { rec.start(); } catch { /* уже запущено */ } } };
+  listening = true;
+  updateMicLabel();
+  rec.start();
+});
+$('#typeForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const v = $('#typeInput').value.trim();
+  if (!v) return;
+  finalText = v;
+  renderHeard();
+  $('#typeInput').value = '';
+});
+
+/* =========================================================
+   Учить (игра)
+   ========================================================= */
+const Learn = {
+  target: null, score: 0, streak: 0, since: 0, done: false,
+  pool() { return Model.labels().filter((l) => Model.count(l) >= 5); },
+  enter() {
+    const pool = this.pool();
+    $('#learnWarn').hidden = pool.length >= 2;
+    Cam.attach($('[data-slot="learn"]'), (f) => this.frame(f));
+    if (!this.target || !pool.includes(this.target)) this.next();
+  },
+  next() {
+    const pool = this.pool();
+    this.done = false;
+    const el = $('#target');
+    el.classList.remove('ok');
+    if (pool.length < 1) { this.target = null; el.textContent = '—'; drawRef(null); return; }
+    let n;
+    do { n = pool[Math.floor(Math.random() * pool.length)]; } while (pool.length > 1 && n === this.target);
+    this.target = n;
+    el.textContent = n;
+    el.classList.toggle('small-word', n.length > 2);
+    drawRef(Model.medoid(n));
+    $('#holdBar').style.width = '0';
+  },
+  frame(f) {
+    if (!this.target || this.done) { Cam.showPred(f.label, 0, !f.hand); return; }
+    const now = performance.now();
+    const hit = f.label === this.target;
+    if (!hit) this.since = now;
+    const prog = hit ? (now - this.since) / 600 : 0;
+    $('#holdBar').style.width = `${Math.min(100, prog * 100)}%`;
+    Cam.showPred(f.label, prog, !f.hand);
+    if (prog >= 1) {
+      this.done = true;
+      this.score += 10 + this.streak * 2;
+      this.streak += 1;
+      $('#score').textContent = this.score;
+      $('#streak').textContent = this.streak;
+      $('#target').classList.add('ok');
+      navigator.vibrate?.([30, 40, 30]);
+      setTimeout(() => this.next(), 900);
+    }
+  },
+};
+$('#skipBtn').addEventListener('click', () => { Learn.streak = 0; $('#streak').textContent = '0'; Learn.next(); });
+
+function drawRef(feat) {
+  const c = $('#refCanvas'), ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (!feat) return;
+  const pts = [];
+  for (let i = 0; i < 21; i++) pts.push([feat[i * 3], feat[i * 3 + 1]]);
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const sc = (c.width - 40) / Math.max(maxX - minX, maxY - minY);
+  const ox = (c.width - (maxX - minX) * sc) / 2, oy = (c.height - (maxY - minY) * sc) / 2;
+  // образец показываем как в зеркале (так человек видит свою руку на экране)
+  const P = (p) => [c.width - (ox + (p[0] - minX) * sc), oy + (p[1] - minY) * sc];
+  ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.strokeStyle = '#2EC4DC';
+  for (const [a, b] of BONES) {
+    const A = P(pts[a]), B = P(pts[b]);
+    ctx.beginPath(); ctx.moveTo(...A); ctx.lineTo(...B); ctx.stroke();
+  }
+  pts.forEach((p, i) => {
+    const [x, y] = P(p);
+    ctx.beginPath(); ctx.arc(x, y, i % 4 === 0 ? 6 : 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = i % 4 === 0 && i ? '#FFC93C' : '#F4F7F8'; ctx.fill();
+  });
+}
+
+/* =========================================================
+   Фразы
+   ========================================================= */
+const Phrases = {
+  cat: 'sos',
+  mine() { try { return JSON.parse(localStorage.getItem('qolday_phrases')) || []; } catch { return []; } },
+  saveMine(a) { localStorage.setItem('qolday_phrases', JSON.stringify(a)); },
+  render() {
+    const cats = [...PHRASES, { id: 'mine', icon: '⭐', kk: t('ph.mine'), ru: t('ph.mine') }];
+    $('#phCats').innerHTML = '';
+    for (const c of cats) {
+      const b = document.createElement('button');
+      b.className = 'chip' + (c.id === this.cat ? ' on' : '');
+      b.setAttribute('role', 'tab');
+      b.textContent = `${c.icon} ${c[lang]}`;
+      b.onclick = () => { this.cat = c.id; this.render(); };
+      $('#phCats').append(b);
+    }
+    const grid = $('#phGrid');
+    grid.innerHTML = '';
+    $('#mineForm').hidden = this.cat !== 'mine';
+    const items = this.cat === 'mine'
+      ? this.mine().map((s) => [s, ''])
+      : PHRASES.find((c) => c.id === this.cat).items;
+    items.forEach(([kk, ru], idx) => {
+      const main = this.cat === 'mine' ? kk : (lang === 'kk' ? kk : ru);
+      const alt = this.cat === 'mine' ? '' : (lang === 'kk' ? ru : kk);
+      const b = document.createElement('button');
+      b.className = 'ph';
+      b.innerHTML = `<span></span><small></small>`;
+      b.firstChild.textContent = main;
+      b.lastChild.textContent = alt;
+      b.onclick = () => openSheet(main, alt);
+      if (this.cat === 'mine') {
+        const d = document.createElement('span');
+        d.className = 'del'; d.textContent = '✕'; d.setAttribute('role', 'button'); d.setAttribute('aria-label', t('tr.delete'));
+        d.onclick = (e) => { e.stopPropagation(); const m = this.mine(); m.splice(idx, 1); this.saveMine(m); this.render(); };
+        b.append(d);
+      }
+      grid.append(b);
+    });
+  },
+};
+$('#mineForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const v = $('#mineInput').value.trim();
+  if (!v) return;
+  const m = Phrases.mine(); m.push(v); Phrases.saveMine(m);
+  $('#mineInput').value = '';
+  Phrases.render();
+});
+let sheetText = '';
+function openSheet(main, alt) {
+  sheetText = main;
+  $('#sheetMain').textContent = main;
+  $('#sheetAlt').textContent = alt;
+  $('#sheet').hidden = false;
+  speak(main, Phrases.cat === 'mine' ? undefined : lang);
+}
+$('#sheetSpeak').addEventListener('click', () => speak(sheetText));
+$('#sheetClose').addEventListener('click', () => { $('#sheet').hidden = true; speechSynthesis?.cancel(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#sheet').hidden = true; });
+
+/* =========================================================
+   База жестов (запись образцов)
+   ========================================================= */
+const Train = {
+  sel: 'А', recording: false, samples: [], lastFeat: null,
+  words() { try { return JSON.parse(localStorage.getItem('qolday_words')) || ['Сәлем', 'Рақмет', 'Иә', 'Жоқ']; } catch { return []; } },
+  saveWords(w) { localStorage.setItem('qolday_words', JSON.stringify(w)); },
+  enter() {
+    Cam.attach($('[data-slot="train"]'), (f) => this.frame(f));
+    this.render();
+  },
+  frame(f) {
+    Cam.showPred(f.label, f.label ? 1 : 0, !f.hand);
+    $('#testPred').textContent = f.label || '—';
+    if (this.recording && f.hand && f.feat) this.samples.push(f.feat);
+  },
+  render() {
+    const mk = (box, list) => {
+      box.innerHTML = '';
+      for (const l of list) {
+        const b = document.createElement('button');
+        const n = Model.count(l);
+        b.className = 'lt' + (l === this.sel ? ' sel' : '') + (n ? ' has' : '');
+        b.innerHTML = `<span></span><span class="n">${n || ''}</span>`;
+        b.firstChild.textContent = l;
+        b.onclick = () => { this.sel = l; this.render(); };
+        box.append(b);
+      }
+    };
+    mk($('#letters'), ALPHABET);
+    const extra = Model.labels().filter((l) => !ALPHABET.includes(l) && !this.words().includes(l));
+    mk($('#words'), [...this.words(), ...extra]);
+    const lab = $('#recLabel');
+    lab.textContent = this.sel;
+    lab.classList.toggle('small-word', this.sel.length > 2);
+    $('#recCount').textContent = Model.count(this.sel);
+    $('#totalCount').textContent = Model.total();
+  },
+  async record() {
+    if (this.recording) return;
+    if (!Cam.running) { await Cam.start(); if (!Cam.running) return; }
+    const btn = $('#recBtn');
+    btn.disabled = true;
+    for (let i = 3; i > 0; i--) {
+      $('span', btn).textContent = `${t('tr.get')}… ${i}`;
+      await sleep(700);
+    }
+    btn.classList.add('on');
+    $('span', btn).textContent = t('tr.recording');
+    this.samples = [];
+    this.recording = true;
+    const T = 3000, t0 = performance.now();
+    await new Promise((res) => {
+      const tick = () => {
+        const p = (performance.now() - t0) / T;
+        $('#recBar').style.width = `${Math.min(100, p * 100)}%`;
+        if (p >= 1) res(); else requestAnimationFrame(tick);
+      };
+      tick();
+    });
+    this.recording = false;
+    // не больше 45 кадров за запись, равномерно
+    const s = this.samples;
+    const step = Math.max(1, s.length / 45);
+    const picked = [];
+    for (let i = 0; i < s.length; i += step) picked.push(s[Math.floor(i)]);
+    if (picked.length) {
+      Model.add(this.sel, picked);
+      toast(`${t('tr.saved')}: ${this.sel} +${picked.length}`);
+    } else {
+      toast(t('cam.noHand'));
+    }
+    btn.disabled = false;
+    btn.classList.remove('on');
+    $('span', btn).textContent = t('tr.record');
+    $('#recBar').style.width = '0';
+    this.render();
+  },
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+$('#recBtn').addEventListener('click', () => Train.record());
+$('#delBtn').addEventListener('click', () => {
+  if (!Model.count(Train.sel) || !confirm(t('tr.confirmDel'))) return;
+  Model.remove(Train.sel);
+  Train.render();
+});
+$('#wordForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const v = $('#wordInput').value.trim();
+  if (!v) return;
+  const w = Train.words();
+  if (!w.includes(v)) { w.push(v); Train.saveWords(w); }
+  Train.sel = v;
+  $('#wordInput').value = '';
+  Train.render();
+});
+$('#expBtn').addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify({ app: 'qolday', v: 1, data: Model.data, words: Train.words() })], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `qolday-dataset-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+$('#impFile').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try {
+    const j = JSON.parse(await f.text());
+    const data = j.data || j;
+    let n = 0;
+    for (const [l, arr] of Object.entries(data)) {
+      if (!Array.isArray(arr)) continue;
+      const ok = arr.filter((x) => Array.isArray(x) && x.length === 63);
+      (Model.data[l] ||= []).push(...ok);
+      n += ok.length;
+    }
+    if (Array.isArray(j.words)) Train.saveWords([...new Set([...Train.words(), ...j.words])]);
+    Model.save();
+    Train.render();
+    toast(`${t('tr.imported')}: ${n}`);
+  } catch (err) {
+    toast(String(err.message || err));
+  }
+  e.target.value = '';
+});
+
+/* =========================================================
+   Навигация
+   ========================================================= */
+const CAMERA_VIEWS = { talk: Talk, learn: Learn, train: Train };
+function route() {
+  const name = (location.hash.replace(/^#\/?/, '') || 'home').split('?')[0];
+  const view = $(`[data-view="${name}"]`) ? name : 'home';
+  $$('.view').forEach((v) => { v.hidden = v.dataset.view !== view; });
+  $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === view));
+  if (CAMERA_VIEWS[view]) {
+    CAMERA_VIEWS[view].enter();
+    if (!Cam.running && Model.ready()) Cam.start();
+    else if (!Cam.running && view === 'train') Cam.start();
+  } else {
+    Cam.stop();
+    if (listening) { listening = false; rec?.stop(); updateMicLabel(); }
+  }
+  window.scrollTo(0, 0);
+}
+window.addEventListener('hashchange', route);
+document.addEventListener('visibilitychange', () => { if (document.hidden && Cam.running) Cam.stop(); });
+
+/* =========================================================
+   PWA: установка и офлайн
+   ========================================================= */
+let deferredPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredPrompt = e;
+  $('#installBtn').hidden = false;
+});
+$('#installBtn').addEventListener('click', async () => {
+  if (!deferredPrompt) return;
+  deferredPrompt.prompt();
+  await deferredPrompt.userChoice;
+  deferredPrompt = null;
+  $('#installBtn').hidden = true;
+});
+window.addEventListener('appinstalled', () => toast(t('install.ok')));
+window.addEventListener('offline', () => toast(t('offline')));
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(console.error));
+}
+
+// для отладки из консоли
+window.qolday = { Model, Cam, Talk, Learn, Train, features };
+
+/* ---------- старт ---------- */
+Model.load();
+Cam.init();
+applyLang();
+route();
+// модель MediaPipe начинаем качать заранее, чтобы камера включалась быстро
+if (Model.ready()) setTimeout(() => Cam.loadModel().catch(() => {}), 1500);

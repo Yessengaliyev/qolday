@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="kk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Qolday — ымдау тілінің аудармашысы</title>
+  <meta name="description" content="Qolday: казахский жестовый язык → текст и голос прямо с камеры телефона. PWA, работает офлайн.">
+  <meta name="theme-color" content="#0B2230">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">↓</a>
+
+  <header class="topbar">
+    <a class="brand" href="#/" aria-label="Qolday">
+      <img src="icons/icon-192.png" alt="" width="36" height="36">
+      <span>Qolday</span>
+    </a>
+    <nav class="nav" aria-label="Menu">
+      <a href="#/talk" data-route="talk" data-i18n="nav.talk"></a>
+      <a href="#/learn" data-route="learn" data-i18n="nav.learn"></a>
+      <a href="#/phrases" data-route="phrases" data-i18n="nav.phrases"></a>
+      <a href="#/train" data-route="train" data-i18n="nav.train"></a>
+    </nav>
+    <div class="lang" role="group" aria-label="Тіл / Язык">
+      <button type="button" data-lang="kk">ҚАЗ</button>
+      <button type="button" data-lang="ru">РУС</button>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- ГЛАВНАЯ -->
+    <section class="view" data-view="home">
+      <div class="hero">
+        <div class="hero-text">
+          <p class="kicker" data-i18n="hero.kicker"></p>
+          <h1 data-i18n="hero.title"></h1>
+          <p class="lead" data-i18n="hero.sub"></p>
+          <div class="hero-actions">
+            <a class="btn btn-gold btn-lg" href="#/talk" data-i18n="hero.cta"></a>
+            <button class="btn btn-ghost btn-lg" id="installBtn" hidden data-i18n="hero.install"></button>
+          </div>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <div class="sun"></div>
+          <svg class="hand-sk" viewBox="0 0 200 220">
+            <g stroke="currentColor" stroke-width="5" stroke-linecap="round" fill="none">
+              <path d="M100 200 L60 160 L42 128 L34 100 M100 200 L82 120 L78 80 L76 52 M82 120 L100 112 L102 70 L104 34 M100 112 L118 118 L124 78 L128 48 M118 118 L136 130 L146 98 L152 76 M100 200 L136 130"/>
+            </g>
+            <g fill="#FFC93C">
+              <circle cx="100" cy="200" r="8"/><circle cx="60" cy="160" r="6"/><circle cx="42" cy="128" r="6"/><circle cx="34" cy="100" r="6"/>
+              <circle cx="82" cy="120" r="6"/><circle cx="78" cy="80" r="6"/><circle cx="76" cy="52" r="6"/>
+              <circle cx="100" cy="112" r="6"/><circle cx="102" cy="70" r="6"/><circle cx="104" cy="34" r="6"/>
+              <circle cx="118" cy="118" r="6"/><circle cx="124" cy="78" r="6"/><circle cx="128" cy="48" r="6"/>
+              <circle cx="136" cy="130" r="6"/><circle cx="146" cy="98" r="6"/><circle cx="152" cy="76" r="6"/>
+            </g>
+          </svg>
+          <div class="bubble b1">Сәлем!</div>
+          <div class="bubble b2">Привет!</div>
+        </div>
+      </div>
+
+      <div class="tiles">
+        <a class="tile t-talk" href="#/talk"><span class="ti">🤟</span><h3 data-i18n="nav.talk"></h3><p data-i18n="tile.talk"></p></a>
+        <a class="tile t-learn" href="#/learn"><span class="ti">🎯</span><h3 data-i18n="nav.learn"></h3><p data-i18n="tile.learn"></p></a>
+        <a class="tile t-ph" href="#/phrases"><span class="ti">💬</span><h3 data-i18n="nav.phrases"></h3><p data-i18n="tile.phrases"></p></a>
+        <a class="tile t-train" href="#/train"><span class="ti">🧠</span><h3 data-i18n="nav.train"></h3><p data-i18n="tile.train"></p></a>
+      </div>
+
+      <div class="how">
+        <h2 data-i18n="how.title"></h2>
+        <ol>
+          <li data-i18n="how.1"></li>
+          <li data-i18n="how.2"></li>
+          <li data-i18n="how.3"></li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- РАЗГОВОР -->
+    <section class="view" data-view="talk" hidden>
+      <div class="talk">
+        <div class="panel panel-signer">
+          <div class="panel-head"><span class="tag tag-sky" data-i18n="talk.signer"></span></div>
+          <div class="cam-slot" data-slot="talk"></div>
+          <div class="model-warn" hidden>
+            <p data-i18n="model.empty"></p>
+            <a class="btn btn-sm btn-ghost" href="#/train" data-i18n="model.go"></a>
+          </div>
+          <div class="out" id="signText" aria-live="polite"></div>
+          <div class="row">
+            <button class="btn btn-gold" id="speakBtn">🔊 <span data-i18n="talk.speak"></span></button>
+            <button class="btn btn-ghost" id="spaceBtn" data-i18n="talk.space"></button>
+            <button class="btn btn-ghost" id="backBtn" aria-label="⌫">⌫</button>
+            <button class="btn btn-ghost" id="clearBtn" data-i18n="talk.clear"></button>
+          </div>
+        </div>
+        <div class="panel panel-hearing" id="hearingPanel">
+          <div class="panel-head">
+            <span class="tag tag-gold" data-i18n="talk.hearing"></span>
+            <label class="switch"><input type="checkbox" id="flipChk"><span data-i18n="talk.flip"></span></label>
+          </div>
+          <div class="heard" id="heardText" aria-live="polite"></div>
+          <div class="row">
+            <button class="btn btn-sky btn-mic" id="micBtn">🎙️ <span data-i18n="talk.mic"></span></button>
+            <select id="srLang" aria-label="Тіл / Язык">
+              <option value="kk-KZ">Қазақша</option>
+              <option value="ru-RU">Русский</option>
+            </select>
+          </div>
+          <form class="type-row" id="typeForm">
+            <input id="typeInput" autocomplete="off" data-i18n-ph="talk.type">
+            <button class="btn btn-ghost" data-i18n="talk.send"></button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- УЧИТЬ -->
+    <section class="view" data-view="learn" hidden>
+      <div class="learn">
+        <div class="learn-card">
+          <div class="learn-top">
+            <span class="stat"><span data-i18n="learn.score"></span>: <b id="score">0</b></span>
+            <span class="stat"><span data-i18n="learn.streak"></span>: <b id="streak">0</b> 🔥</span>
+          </div>
+          <p class="muted" data-i18n="learn.show"></p>
+          <div class="target" id="target">—</div>
+          <div class="ref">
+            <canvas id="refCanvas" width="220" height="220"></canvas>
+            <span class="muted small" data-i18n="learn.ref"></span>
+          </div>
+          <div class="hold"><div class="hold-bar" id="holdBar"></div></div>
+          <button class="btn btn-ghost" id="skipBtn" data-i18n="learn.skip"></button>
+          <p class="model-warn" id="learnWarn" hidden><span data-i18n="learn.need"></span> <a href="#/train" data-i18n="model.go"></a></p>
+        </div>
+        <div class="cam-slot" data-slot="learn"></div>
+      </div>
+    </section>
+
+    <!-- ФРАЗЫ -->
+    <section class="view" data-view="phrases" hidden>
+      <div class="page-head">
+        <h1 data-i18n="ph.title"></h1>
+        <p class="lead" data-i18n="ph.sub"></p>
+      </div>
+      <div class="chips" id="phCats" role="tablist"></div>
+      <div class="ph-grid" id="phGrid"></div>
+      <form class="type-row mine-form" id="mineForm" hidden>
+        <input id="mineInput" autocomplete="off" data-i18n-ph="ph.addPh">
+        <button class="btn btn-gold" data-i18n="ph.add"></button>
+      </form>
+    </section>
+
+    <!-- БАЗА ЖЕСТОВ -->
+    <section class="view" data-view="train" hidden>
+      <div class="page-head">
+        <h1 data-i18n="tr.title"></h1>
+        <p class="lead" data-i18n="tr.sub"></p>
+      </div>
+      <div class="train">
+        <div class="train-left">
+          <div class="cam-slot" data-slot="train"></div>
+          <div class="rec-box">
+            <div class="rec-label" id="recLabel">А</div>
+            <div class="rec-info">
+              <div><b id="recCount">0</b> <span data-i18n="tr.samples"></span></div>
+              <div class="muted small"><span data-i18n="tr.test"></span>: <b id="testPred">—</b></div>
+            </div>
+            <button class="btn btn-gold btn-lg" id="recBtn">⏺ <span data-i18n="tr.record"></span></button>
+          </div>
+          <div class="rec-progress"><div id="recBar"></div></div>
+          <div class="row">
+            <button class="btn btn-ghost btn-sm" id="delBtn" data-i18n="tr.delete"></button>
+            <button class="btn btn-ghost btn-sm" id="expBtn" data-i18n="tr.export"></button>
+            <label class="btn btn-ghost btn-sm"><span data-i18n="tr.import"></span><input type="file" id="impFile" accept="application/json,.json" hidden></label>
+            <span class="muted small"><span data-i18n="tr.total"></span>: <b id="totalCount">0</b></span>
+          </div>
+        </div>
+        <div class="train-right">
+          <h3 data-i18n="tr.letters"></h3>
+          <div class="letters" id="letters"></div>
+          <h3 data-i18n="tr.words"></h3>
+          <div class="letters words" id="words"></div>
+          <form class="type-row" id="wordForm">
+            <input id="wordInput" maxlength="24" autocomplete="off" data-i18n-ph="tr.wordPh">
+            <button class="btn btn-ghost" data-i18n="tr.addWord"></button>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Общая камера: переносится в нужный раздел -->
+  <template id="camTpl">
+    <div class="stage">
+      <video playsinline muted></video>
+      <canvas></canvas>
+      <div class="stage-overlay">
+        <button class="btn btn-gold" data-cam-start data-i18n="cam.start"></button>
+        <p class="stage-msg"></p>
+      </div>
+      <div class="pred" hidden>
+        <svg viewBox="0 0 44 44"><circle cx="22" cy="22" r="19"/><circle class="ring" cx="22" cy="22" r="19"/></svg>
+        <span class="pred-label"></span>
+      </div>
+      <button class="cam-switch" data-cam-switch data-i18n-aria="cam.switch">⟲</button>
+    </div>
+  </template>
+
+  <div class="sheet" id="sheet" hidden>
+    <div class="sheet-inner">
+      <p class="sheet-main" id="sheetMain"></p>
+      <p class="sheet-alt" id="sheetAlt"></p>
+      <div class="row center">
+        <button class="btn btn-gold btn-lg" id="sheetSpeak">🔊</button>
+        <button class="btn btn-ghost btn-lg" id="sheetClose" data-i18n="ph.close"></button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
