@@ -1,7 +1,7 @@
 {
   "name": "Qolday — ымдау тілінің аудармашысы",
   "short_name": "Qolday",
-  "description": "Казахский жестовый язык → текст и голос. Қазақ ымдау тілі → мәтін және дауыс.",
+  "description": "Қазақ ымдау тілін камера арқылы мәтінге және дауысқа аударады.",
   "lang": "kk",
   "start_url": "./",
   "scope": "./",
@@ -9,14 +9,51 @@
   "orientation": "any",
   "background_color": "#0B2230",
   "theme_color": "#0B2230",
-  "categories": ["accessibility", "education", "utilities"],
+  "categories": [
+    "accessibility",
+    "education",
+    "utilities"
+  ],
   "icons": [
-    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
   ],
   "shortcuts": [
-    { "name": "Сөйлесу / Разговор", "url": "./#/talk", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] },
-    { "name": "Фразалар / Фразы", "url": "./#/phrases", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] }
+    {
+      "name": "Сөйлесу",
+      "url": "./#/talk",
+      "icons": [
+        {
+          "src": "icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Фразалар",
+      "url": "./#/phrases",
+      "icons": [
+        {
+          "src": "icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    }
   ]
 }

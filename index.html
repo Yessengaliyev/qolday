@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Qolday — ымдау тілінің аудармашысы</title>
-  <meta name="description" content="Qolday: казахский жестовый язык → текст и голос прямо с камеры телефона. PWA, работает офлайн.">
+  <meta name="description" content="Qolday: қазақ ымдау тілін телефон камерасы арқылы мәтінге және дауысқа аударады. PWA, интернетсіз де жұмыс істейді.">
   <meta name="theme-color" content="#0B2230">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
@@ -30,10 +30,6 @@
       <a href="#/phrases" data-route="phrases" data-i18n="nav.phrases"></a>
       <a href="#/train" data-route="train" data-i18n="nav.train"></a>
     </nav>
-    <div class="lang" role="group" aria-label="Тіл / Язык">
-      <button type="button" data-lang="kk">ҚАЗ</button>
-      <button type="button" data-lang="ru">РУС</button>
-    </div>
     <button type="button" class="acct-btn" id="acctBtn"></button>
   </header>
 
@@ -65,7 +61,7 @@
             </g>
           </svg>
           <div class="bubble b1">Сәлем!</div>
-          <div class="bubble b2">Привет!</div>
+          <div class="bubble b2">Рақмет!</div>
         </div>
       </div>
 
@@ -96,7 +92,7 @@
             <p data-i18n="model.empty"></p>
             <a class="btn btn-sm btn-ghost" href="#/train" data-i18n="model.go"></a>
           </div>
-          <div class="out" id="signText" aria-live="polite"></div>
+          <div class="text-box"><div class="out" id="signText" aria-live="polite"></div><button class="clear-x" id="clearSignX" type="button" data-i18n-aria="talk.clear">✕</button></div>
           <div class="row">
             <button class="btn btn-gold" id="speakBtn">🔊 <span data-i18n="talk.speak"></span></button>
             <button class="btn btn-ghost" id="spaceBtn" data-i18n="talk.space"></button>
@@ -109,13 +105,10 @@
             <span class="tag tag-gold" data-i18n="talk.hearing"></span>
             <label class="switch"><input type="checkbox" id="flipChk"><span data-i18n="talk.flip"></span></label>
           </div>
-          <div class="heard" id="heardText" aria-live="polite"></div>
+          <div class="text-box grow"><div class="heard" id="heardText" aria-live="polite"></div><button class="clear-x" id="clearHeardX" type="button" data-i18n-aria="talk.clear">✕</button></div>
           <div class="row">
             <button class="btn btn-sky btn-mic" id="micBtn">🎙️ <span data-i18n="talk.mic"></span></button>
-            <select id="srLang" aria-label="Тіл / Язык">
-              <option value="kk-KZ">Қазақша</option>
-              <option value="ru-RU">Русский</option>
-            </select>
+            <button class="btn btn-ghost" id="clearHeardBtn" type="button" data-i18n="talk.clear"></button>
           </div>
           <form class="type-row" id="typeForm">
             <input id="typeInput" autocomplete="off" data-i18n-ph="talk.type">

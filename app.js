@@ -13,29 +13,23 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 /* =========================================================
    Язык интерфейса
    ========================================================= */
-let lang = localStorage.getItem('qolday_lang') || 'kk';
-const t = (k) => STRINGS[lang][k] ?? STRINGS.ru[k] ?? k;
+// Интерфейс только на казахском
+const lang = 'kk';
+const t = (k) => STRINGS.kk[k] ?? k;
 
 function applyLang() {
   document.documentElement.lang = lang;
   $$('[data-i18n]').forEach((el) => { el.innerHTML = t(el.dataset.i18n); });
   $$('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
   $$('[data-i18n-aria]').forEach((el) => { el.setAttribute('aria-label', t(el.dataset.i18nAria)); });
-  $$('.lang button').forEach((b) => b.classList.toggle('on', b.dataset.lang === lang));
   $('#signText').dataset.empty = t('talk.empty');
   $('#heardText').dataset.empty = t('talk.heardEmpty');
-  $('#srLang').value = lang === 'kk' ? 'kk-KZ' : 'ru-RU';
   Phrases.render();
   Cam.refreshMsg();
   updateMicLabel();
   Acct.render(); // applyLang вызывается только после объявления Acct (старт в конце файла)
   Cloud.setLang(lang);
 }
-$$('.lang button').forEach((b) => b.addEventListener('click', () => {
-  lang = b.dataset.lang;
-  localStorage.setItem('qolday_lang', lang);
-  applyLang();
-}));
 
 function toast(msg, ms = 2200) {
   const el = $('#toast');
@@ -55,7 +49,7 @@ function speak(text, langHint) {
   const isKk = langHint ? langHint === 'kk' : /[әғқңөұүһі]/i.test(text) || lang === 'kk';
   const voices = speechSynthesis.getVoices();
   const v = (isKk && voices.find((x) => x.lang.toLowerCase().startsWith('kk'))) ||
-    voices.find((x) => x.lang.toLowerCase().startsWith('ru'));
+    voices.find((x) => x.lang.toLowerCase().startsWith('ru')); // казахского голоса в системе часто нет — тогда читает русский голос
   if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = isKk ? 'kk-KZ' : 'ru-RU'; }
   u.rate = 0.95;
   speechSynthesis.speak(u);
@@ -183,7 +177,7 @@ const Model = {
     const ranked = Object.entries(votes).sort((a, b) => b[1] - a[1]);
     const sum = ranked.reduce((s, x) => s + x[1], 0);
     const conf = ranked[0][1] / sum;
-    return conf >= 0.6 ? { label: ranked[0][0], conf } : { label: null, conf };
+    return conf >= 0.55 ? { label: ranked[0][0], conf } : { label: null, conf };
   },
   // образец «посередине» класса — рисуем как подсказку
   medoid(label) {
@@ -323,13 +317,13 @@ const Cam = {
       const p = Model.predict(feat);
       frame = { hand: true, feat, raw: p?.label ?? null, conf: p?.conf ?? 0 };
     }
-    // сглаживание: метка засчитывается, если держится в 5 из 7 последних кадров
+    // сглаживание: метка засчитывается, если держится в 3 из 5 последних кадров (быстрый отклик)
     this.buf.push(frame.hand ? frame.raw : undefined);
-    if (this.buf.length > 7) this.buf.shift();
+    if (this.buf.length > 5) this.buf.shift();
     const cnt = {};
     this.buf.forEach((x) => { if (x) cnt[x] = (cnt[x] || 0) + 1; });
     const top = Object.entries(cnt).sort((a, b) => b[1] - a[1])[0];
-    frame.label = top && top[1] >= 5 ? top[0] : null;
+    frame.label = top && top[1] >= 3 ? top[0] : null;
     this.onFrame?.(frame);
   },
   draw(lm) {
@@ -372,7 +366,7 @@ function applyLangTo(root) {
    Разговор
    ========================================================= */
 const Talk = {
-  text: '', HOLD: 650, stable: null, since: 0, committed: null, lastHand: 0, spaced: true,
+  text: '', HOLD: 350, stable: null, since: 0, committed: null, lastHand: 0, spaced: true,
   enter() {
     Cam.attach($('[data-slot="talk"]'), (f) => this.frame(f));
     $('.panel-signer .model-warn').hidden = Model.ready();
@@ -381,7 +375,7 @@ const Talk = {
   frame(f) {
     const now = performance.now();
     if (!f.hand) {
-      if (!this.spaced && this.text && now - this.lastHand > 1300) {
+      if (!this.spaced && this.text && now - this.lastHand > 1000) {
         if (!this.text.endsWith(' ')) this.text += ' ';
         this.spaced = true;
         this.render();
@@ -423,7 +417,12 @@ const Talk = {
 $('#speakBtn').addEventListener('click', () => speak(Talk.text));
 $('#spaceBtn').addEventListener('click', () => { Talk.text += ' '; Talk.spaced = true; Talk.render(); });
 $('#backBtn').addEventListener('click', () => { Talk.text = Talk.text.slice(0, -1); Talk.render(); });
-$('#clearBtn').addEventListener('click', () => { Talk.text = ''; Talk.render(); });
+const clearSign = () => { Talk.text = ''; Talk.spaced = true; Talk.committed = null; Talk.render(); };
+$('#clearBtn').addEventListener('click', clearSign);
+$('#clearSignX').addEventListener('click', clearSign);
+const clearHeard = () => { finalText = ''; renderHeard(); };
+$('#clearHeardBtn').addEventListener('click', clearHeard);
+$('#clearHeardX').addEventListener('click', clearHeard);
 $('#flipChk').addEventListener('change', (e) => $('#hearingPanel').classList.toggle('flip', e.target.checked));
 
 // распознавание речи слышащего
@@ -444,7 +443,7 @@ $('#micBtn').addEventListener('click', () => {
   if (!SR) { toast(t('talk.noSR'), 4000); return; }
   if (listening) { listening = false; rec?.stop(); updateMicLabel(); return; }
   rec = new SR();
-  rec.lang = $('#srLang').value;
+  rec.lang = 'kk-KZ';
   rec.continuous = true;
   rec.interimResults = true;
   finalText = '';
@@ -503,7 +502,7 @@ const Learn = {
     const now = performance.now();
     const hit = f.label === this.target;
     if (!hit) this.since = now;
-    const prog = hit ? (now - this.since) / 600 : 0;
+    const prog = hit ? (now - this.since) / 300 : 0;
     $('#holdBar').style.width = `${Math.min(100, prog * 100)}%`;
     Cam.showPred(f.label, prog, !f.hand);
     if (prog >= 1) {
@@ -514,7 +513,7 @@ const Learn = {
       $('#streak').textContent = this.streak;
       $('#target').classList.add('ok');
       navigator.vibrate?.([30, 40, 30]);
-      setTimeout(() => this.next(), 900);
+      setTimeout(() => this.next(), 600);
     }
   },
 };
@@ -569,8 +568,8 @@ const Phrases = {
       ? this.mine().map((s) => [s, ''])
       : PHRASES.find((c) => c.id === this.cat).items;
     items.forEach(([kk, ru], idx) => {
-      const main = this.cat === 'mine' ? kk : (lang === 'kk' ? kk : ru);
-      const alt = this.cat === 'mine' ? '' : (lang === 'kk' ? ru : kk);
+      const main = kk; // только казахский текст
+      const alt = '';
       const b = document.createElement('button');
       b.className = 'ph';
       b.innerHTML = `<span></span><small></small>`;
@@ -932,4 +931,4 @@ Cloud.init((u) => Acct.onUser(u))
   .then(() => { Acct.cloudOk = true; Cloud.setLang(lang); Acct.render(); return Acct.loadShared(); })
   .catch((e) => { console.warn('cloud offline', e); Acct.render(); });
 // модель MediaPipe начинаем качать заранее, чтобы камера включалась быстро
-if (Model.ready()) setTimeout(() => Cam.loadModel().catch(() => {}), 1500);
+setTimeout(() => Cam.loadModel().catch(() => {}), 600);
