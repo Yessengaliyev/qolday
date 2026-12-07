@@ -155,7 +155,7 @@ const Model = {
   calibrate() {
     const d = [];
     const byLabel = {};
-    for (const s of this.index) (byLabel[s.l] ||= []).push(s.c);
+    for (const s of this.index) (byLabel[s.l + '|' + s.c.n] ||= []).push(s.c);
     for (const s of Object.values(byLabel)) {
       for (let i = 0; i < s.length; i += 3) {
         let best = Infinity;
@@ -167,28 +167,52 @@ const Model = {
     d.sort((a, b) => a - b);
     this.thr = Math.min(1.2, Math.max(0.35, d[Math.floor(d.length / 2)] * 4));
   },
+  // Ищет, к какому жесту ближе всего. Сравнивает только с образцами с тем же числом рук.
+  // Строгая зона (до thr) — принимаем сразу. Мягкая зона (до thr × 1.7) — принимаем, если этот жест
+  // заметно ближе любого другого: так жест узнаётся, даже если сделан примерно.
   predict(f) {
-    if (!this.index.length) return null;
-    const c = canon(f), cm = mirrorCanon(c);
-    // левая/правая рука: MediaPipe у края кадра может их перепутать — берём лучший из двух вариантов
-    const all = this.index.map((s) => [Math.min(cdist(c, s.c), cdist(cm, s.c)), s.l]);
+    const c = canon(f);
+    const all = [];
+    for (const s of this.index) if (s.c.n === c.n) all.push([cdist(c, s.c), s.l]);
+    if (!all.length) return null;
     all.sort((a, b) => a[0] - b[0]);
-    if (all[0][0] > this.thr) return { label: null, conf: 0 };
+    const d1 = all[0][0];
+    const other = all.find((x) => x[1] !== all[0][1]);
+    const d2 = other ? other[0] : Infinity;
+    const loose = this.thr * 1.7;
+    const no = { label: null, conf: 0, d: d1 / this.thr };
+    if (d1 > loose) return no;
+    if (d1 > this.thr && d1 > d2 * 0.75) return no;
     const k = Math.min(7, all.length);
     const votes = {};
     for (let i = 0; i < k; i++) {
-      if (all[i][0] > this.thr * 1.3) break;
+      if (all[i][0] > Math.max(loose, d1 * 1.3)) break;
       votes[all[i][1]] = (votes[all[i][1]] || 0) + 1 / (1 + all[i][0] * 4);
     }
     const ranked = Object.entries(votes).sort((a, b) => b[1] - a[1]);
     const sum = ranked.reduce((s, x) => s + x[1], 0);
     const conf = ranked[0][1] / sum;
-    return conf >= 0.55 ? { label: ranked[0][0], conf } : { label: null, conf };
+    return conf >= 0.5 ? { label: ranked[0][0], conf, d: d1 / this.thr } : { ...no, conf };
   },
-  // образец «посередине» класса — рисуем как подсказку
+  // несколько вариантов кадра: первый — обе руки вместе, дальше — каждая рука отдельно.
+  // Если жест из двух рук узнан уверенно — он главнее (руки двуручного жеста сами по себе часто похожи на буквы).
+  // Иначе берём самую близкую букву из отдельных рук (вторая рука может быть просто в кадре).
+  predictAny(list) {
+    let best = null;
+    for (const [i, f] of list.entries()) {
+      const p = this.predict(f);
+      if (!p?.label) continue;
+      if (i === 0 && handsOf(f) === 2 && p.d <= 1) return p;
+      if (!best || p.d < best.d) best = p;
+    }
+    return best || { label: null, conf: 0 };
+  },
+  // образец «посередине» класса — рисуем как подсказку (берём самый частый вариант: 1 или 2 руки)
   medoid(label) {
-    const s = this.data[label];
+    let s = this.data[label];
     if (!s?.length) return null;
+    const two = s.filter((f) => handsOf(f) === 2);
+    s = two.length * 2 > s.length ? two : s.filter((f) => handsOf(f) === 1);
     let best = s[0], bestD = Infinity;
     const step = Math.max(1, Math.floor(s.length / 30));
     const cs = s.map(canon);
@@ -201,53 +225,97 @@ const Model = {
   },
 };
 
-/* Признаки «в координатах ладони».
-   Оси строятся по самой руке: Y — от запястья к основанию среднего пальца, X — от указательного к мизинцу,
-   Z — перпендикуляр к ладони. Поэтому не важно, где рука в кадре, насколько она наклонена, повёрнута
-   и как далеко от камеры: сравнивается только форма кисти. Дополнительно 2 числа — куда смотрят пальцы
-   на экране (вверх / вбок / вниз), с малым весом: этим отличаются некоторые буквы. */
+/* Признаки жеста.
+   Образец (то, что хранится): 1 рука — 63 числа, 2 руки — 129 чисел (рука слева на кадре, рука справа,
+   и где вторая рука относительно первой).
+   Для сравнения каждая рука переводится в «координаты ладони»: оси строятся по самой руке
+   (Y — от запястья к среднему пальцу, X — от указательного к мизинцу, Z — перпендикуляр к ладони),
+   поэтому место в кадре, наклон, поворот и расстояние почти не влияют.
+   К координатам точек добавляется «форма всей кисти»: насколько согнут каждый сустав и куда смотрит
+   каждый палец. Эти признаки грубее координат, поэтому жест узнаётся и когда сделан не идеально точно. */
 const ZW = 0.5;  // глубина у MediaPipe шумная — вес меньше
 const OW = 0.35; // вес направления пальцев на экране
-function canon(f) {
+const CW = 0.55; // вес точных координат точек
+const AW = 0.9;  // вес сгибов суставов
+const DW = 0.6;  // вес направлений пальцев
+const RW = 0.35; // вес взаимного положения двух рук
+const FINGERS = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+const HAND_D = 95; // длина описания одной руки: 65 координат + 15 сгибов + 15 направлений
+
+const dot3 = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+const sub3 = (u, v) => [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+const norm3 = (u) => { const l = Math.hypot(u[0], u[1], u[2]) || 1; return [u[0] / l, u[1] / l, u[2] / l]; };
+
+// одна рука (63 числа) → описание длиной HAND_D
+function handDesc(f) {
   const o = [f[0], f[1], f[2]];
-  const sub = (i) => [f[i * 3] - o[0], f[i * 3 + 1] - o[1], f[i * 3 + 2] - o[2]];
-  const dot = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-  const yv = sub(9);
+  const pt = (i) => [f[i * 3] - o[0], f[i * 3 + 1] - o[1], f[i * 3 + 2] - o[2]];
+  const yv = pt(9);
   const s = Math.hypot(yv[0], yv[1], yv[2]) || 1;
   const y = [yv[0] / s, yv[1] / s, yv[2] / s];
-  const a = sub(5), b = sub(17);
-  let x = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-  const k = dot(x, y);
-  x = [x[0] - k * y[0], x[1] - k * y[1], x[2] - k * y[2]];
-  const xl = Math.hypot(x[0], x[1], x[2]) || 1;
-  x = [x[0] / xl, x[1] / xl, x[2] / xl];
+  let x = sub3(pt(17), pt(5));
+  const k = dot3(x, y);
+  x = norm3([x[0] - k * y[0], x[1] - k * y[1], x[2] - k * y[2]]);
   const z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
-  const out = new Float32Array(65);
+  const P = [];
+  for (let i = 0; i < 21; i++) { const v = pt(i); P.push([dot3(v, x) / s, dot3(v, y) / s, dot3(v, z) / s]); }
+  const out = new Float32Array(HAND_D);
   for (let i = 0; i < 21; i++) {
-    const v = sub(i);
-    out[i * 3] = dot(v, x) / s;
-    out[i * 3 + 1] = dot(v, y) / s;
-    out[i * 3 + 2] = (dot(v, z) / s) * ZW;
+    out[i * 3] = P[i][0] * CW;
+    out[i * 3 + 1] = P[i][1] * CW;
+    out[i * 3 + 2] = P[i][2] * ZW * CW;
   }
   const l2 = Math.hypot(yv[0], yv[1]) || 1;
   out[63] = (yv[0] / l2) * OW;
   out[64] = (yv[1] / l2) * OW;
+  let a = 65, d = 80;
+  for (const ch of FINGERS) {
+    const pts = [P[0], ...ch.map((i) => P[i])];
+    for (let j = 1; j <= 3; j++) {
+      const u = norm3(sub3(pts[j], pts[j - 1])), w = norm3(sub3(pts[j + 1], pts[j]));
+      out[a++] = (Math.acos(Math.max(-1, Math.min(1, dot3(u, w)))) / Math.PI) * AW; // 0 — прямой, 1 — согнут назад
+    }
+    const dir = norm3(sub3(pts[4], pts[1]));
+    out[d++] = dir[0] * DW; out[d++] = dir[1] * DW; out[d++] = dir[2] * ZW * DW;
+  }
   return out;
 }
-// та же рука в зеркале (левая ↔ правая): глубина относительно ладони и направление по X меняют знак
-function mirrorCanon(c) {
+// та же рука в зеркале (левая ↔ правая): меняют знак глубина относительно ладони и направление по X на экране
+function mirrorHand(c) {
   const m = Float32Array.from(c);
   for (let i = 2; i < 63; i += 3) m[i] = -m[i];
   m[63] = -m[63];
+  for (let i = 82; i < HAND_D; i += 3) m[i] = -m[i];
   return m;
 }
-function cdist(a, b) {
+function sq(a, b) {
   let s = 0;
   for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; }
-  return Math.sqrt(s);
+  return s;
+}
+// образец → то, что сравниваем: { n: число рук, h: [описания рук], r: взаимное положение }
+function canon(f) {
+  if (f.length >= 129) {
+    const a = handDesc(f.slice(0, 63)), b = handDesc(f.slice(63, 126));
+    const r = [f[126] * RW, f[127] * RW, f[128] * RW * ZW];
+    return { n: 2, h: [a, b], m: [mirrorHand(a), mirrorHand(b)], r };
+  }
+  const a = handDesc(f);
+  return { n: 1, h: [a], m: [mirrorHand(a)] };
+}
+// расстояние между двумя «канонами» с одинаковым числом рук.
+// Каждая рука может оказаться зеркальной (MediaPipe путает левую/правую, человек — левша).
+function cdist(q, s) {
+  const hd = (i, j) => Math.min(sq(q.h[i], s.h[j]), sq(q.m[i], s.h[j]));
+  if (q.n === 1) return Math.sqrt(hd(0, 0));
+  const r = q.r, t = s.r;
+  // как есть / две руки поменялись местами (зеркальный показ)
+  const same = (hd(0, 0) + hd(1, 1)) / 2 + sq(r, t);
+  const swap = (hd(0, 1) + hd(1, 0)) / 2 + sq([r[0], -r[1], -r[2]], t);
+  return Math.sqrt(Math.min(same, swap));
 }
 
-// Признаки: точки относительно запястья, нормированы на размер ладони, левая рука зеркалится в правую
+// Признаки одной руки: точки относительно запястья, нормированы на размер ладони, левая рука зеркалится в правую
 function features(lm, handedness, aspect) {
   const w = lm[0];
   let pts = lm.map((p) => [(p.x - w.x) * aspect, p.y - w.y, p.z - w.z]);
@@ -255,6 +323,25 @@ function features(lm, handedness, aspect) {
   const s = Math.hypot(pts[9][0], pts[9][1], pts[9][2]) || 1;
   return pts.flatMap((p) => p.map((v) => Math.round((v / s) * 1000) / 1000));
 }
+// Признаки двух рук: рука слева на кадре, рука справа (без зеркалирования — так их можно нарисовать),
+// и вектор от первого запястья ко второму в размерах ладони
+function features2(lmA, lmB, aspect) {
+  const one = (lm) => {
+    const w = lm[0];
+    const pts = lm.map((p) => [(p.x - w.x) * aspect, p.y - w.y, p.z - w.z]);
+    return { pts, s: Math.hypot(pts[9][0], pts[9][1], pts[9][2]) || 1 };
+  };
+  const A = one(lmA), B = one(lmB);
+  const s = (A.s + B.s) / 2;
+  const r3 = (v) => Math.round(v * 1000) / 1000;
+  const rel = [(lmB[0].x - lmA[0].x) * aspect / s, (lmB[0].y - lmA[0].y) / s, (lmB[0].z - lmA[0].z) / s];
+  return [
+    ...A.pts.flatMap((p) => p.map((v) => r3(v / A.s))),
+    ...B.pts.flatMap((p) => p.map((v) => r3(v / B.s))),
+    ...rel.map(r3),
+  ];
+}
+const handsOf = (f) => (f.length >= 129 ? 2 : 1);
 
 const BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
   [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [0, 17], [17, 18], [18, 19], [19, 20]];
@@ -303,7 +390,7 @@ const Cam = {
         const fs = await FilesetResolver.forVisionTasks(`${MP_URL}/wasm`);
         const opts = (delegate) => ({
           baseOptions: { modelAssetPath: MODEL_URL, delegate },
-          runningMode: 'VIDEO', numHands: 1,
+          runningMode: 'VIDEO', numHands: 2,
           minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
         });
         try { this.landmarker = await HandLandmarker.createFromOptions(fs, opts('GPU')); }
@@ -351,14 +438,17 @@ const Cam = {
     this.lastT = v.currentTime;
     if (this.canvas.width !== v.videoWidth) { this.canvas.width = v.videoWidth; this.canvas.height = v.videoHeight; }
     const res = this.landmarker.detectForVideo(v, performance.now());
-    const lm = res.landmarks?.[0];
-    this.draw(lm);
-    let frame = { hand: false, label: null, conf: 0, feat: null };
-    if (lm) {
-      const hd = res.handedness?.[0]?.[0]?.categoryName;
-      const feat = features(lm, hd, v.videoWidth / v.videoHeight);
-      const p = Model.predict(feat);
-      frame = { hand: true, feat, raw: p?.label ?? null, conf: p?.conf ?? 0 };
+    const hands = (res.landmarks || []).map((lm, i) => ({ lm, hd: res.handedness?.[i]?.[0]?.categoryName }));
+    hands.sort((a, b) => a.lm[0].x - b.lm[0].x); // слева направо по кадру
+    this.draw(hands.map((h) => h.lm));
+    let frame = { hand: false, hands: 0, label: null, conf: 0, feat: null };
+    if (hands.length) {
+      const aspect = v.videoWidth / v.videoHeight;
+      const ones = hands.map((h) => features(h.lm, h.hd, aspect));
+      const feat = hands.length >= 2 ? features2(hands[0].lm, hands[1].lm, aspect) : ones[0];
+      // две руки: жест из двух рук, но если такого нет — может, одна рука показывает жест, а вторая просто в кадре
+      const p = Model.predictAny(hands.length >= 2 ? [feat, ...ones] : ones);
+      frame = { hand: true, hands: hands.length, feat, raw: p.label, conf: p.conf };
     }
     // сглаживание: метка засчитывается, если держится в 3 из 5 последних кадров (быстрый отклик)
     this.buf.push(frame.hand ? frame.raw : undefined);
@@ -369,10 +459,13 @@ const Cam = {
     frame.label = top && top[1] >= 3 ? top[0] : null;
     this.onFrame?.(frame);
   },
-  draw(lm) {
+  draw(list) {
     const { ctx, canvas } = this;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (!lm) return;
+    for (const lm of list) this.drawHand(lm);
+  },
+  drawHand(lm) {
+    const { ctx, canvas } = this;
     const W = canvas.width, H = canvas.height;
     ctx.lineWidth = Math.max(3, W / 220);
     ctx.strokeStyle = 'rgba(46,196,220,.9)';
@@ -566,24 +659,34 @@ function drawRef(feat) {
   const c = $('#refCanvas'), ctx = c.getContext('2d');
   ctx.clearRect(0, 0, c.width, c.height);
   if (!feat) return;
-  const pts = [];
-  for (let i = 0; i < 21; i++) pts.push([feat[i * 3], feat[i * 3 + 1]]);
-  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  // одна или две руки (у второй руки точки сдвинуты на вектор между запястьями)
+  const hands = [[]];
+  for (let i = 0; i < 21; i++) hands[0].push([feat[i * 3], feat[i * 3 + 1]]);
+  if (handsOf(feat) === 2) {
+    const rx = feat[126], ry = feat[127];
+    hands.push([]);
+    for (let i = 21; i < 42; i++) hands[1].push([feat[i * 3] + rx, feat[i * 3 + 1] + ry]);
+  }
+  const all = hands.flat();
+  const xs = all.map((p) => p[0]), ys = all.map((p) => p[1]);
   const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
   const sc = (c.width - 40) / Math.max(maxX - minX, maxY - minY);
   const ox = (c.width - (maxX - minX) * sc) / 2, oy = (c.height - (maxY - minY) * sc) / 2;
   // образец показываем как в зеркале (так человек видит свою руку на экране)
   const P = (p) => [c.width - (ox + (p[0] - minX) * sc), oy + (p[1] - minY) * sc];
-  ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.strokeStyle = '#2EC4DC';
-  for (const [a, b] of BONES) {
-    const A = P(pts[a]), B = P(pts[b]);
-    ctx.beginPath(); ctx.moveTo(...A); ctx.lineTo(...B); ctx.stroke();
+  const r = hands.length === 2 ? 0.6 : 1;
+  ctx.lineWidth = 5 * r; ctx.lineCap = 'round'; ctx.strokeStyle = '#2EC4DC';
+  for (const pts of hands) {
+    for (const [a, b] of BONES) {
+      const A = P(pts[a]), B = P(pts[b]);
+      ctx.beginPath(); ctx.moveTo(...A); ctx.lineTo(...B); ctx.stroke();
+    }
+    pts.forEach((p, i) => {
+      const [x, y] = P(p);
+      ctx.beginPath(); ctx.arc(x, y, (i % 4 === 0 ? 6 : 4.5) * r, 0, Math.PI * 2);
+      ctx.fillStyle = i % 4 === 0 && i ? '#FFC93C' : '#F4F7F8'; ctx.fill();
+    });
   }
-  pts.forEach((p, i) => {
-    const [x, y] = P(p);
-    ctx.beginPath(); ctx.arc(x, y, i % 4 === 0 ? 6 : 4.5, 0, Math.PI * 2);
-    ctx.fillStyle = i % 4 === 0 && i ? '#FFC93C' : '#F4F7F8'; ctx.fill();
-  });
 }
 
 /* =========================================================
@@ -664,6 +767,8 @@ const Train = {
     Cam.showPred(f.label, f.label ? 1 : 0, !f.hand);
     $('#testPred').textContent = f.label || '—';
     if (this.recording && f.hand && f.feat) this.samples.push(f.feat);
+    const hc = $('#handsNow');
+    if (hc) hc.textContent = f.hands ? `${f.hands} ${t('tr.hands')}` : '—';
   },
   render() {
     const mk = (box, list) => {
@@ -714,14 +819,17 @@ const Train = {
       tick();
     });
     this.recording = false;
+    // жест одной или двумя руками — как было в большинстве кадров; кадры с другим числом рук отбрасываем
+    const n2 = this.samples.filter((f) => handsOf(f) === 2).length;
+    const nh = n2 * 2 > this.samples.length ? 2 : 1;
     // не больше 30 кадров за запись, равномерно
-    const s = this.samples;
+    const s = this.samples.filter((f) => handsOf(f) === nh);
     const step = Math.max(1, s.length / 30);
     const picked = [];
     for (let i = 0; i < s.length; i += step) picked.push(s[Math.floor(i)]);
     if (picked.length) {
       Model.add(this.sel, picked);
-      toast(`${t('tr.saved')}: ${this.sel} +${picked.length}`);
+      toast(`${t('tr.saved')}: ${this.sel} +${picked.length} · ${nh} ${t('tr.hands')}`);
     } else {
       toast(t('cam.noHand'));
     }
@@ -771,7 +879,7 @@ $('#impFile').addEventListener('change', async (e) => {
     let n = 0;
     for (const [l, arr] of Object.entries(data)) {
       if (!Array.isArray(arr)) continue;
-      const ok = arr.filter((x) => Array.isArray(x) && x.length === 63 && x.every(Number.isFinite));
+      const ok = arr.filter((x) => Array.isArray(x) && (x.length === 63 || x.length === 129) && x.every(Number.isFinite));
       for (let i = 0; i < ok.length; i += 30) Model.add(l.slice(0, 24), ok.slice(i, i + 30));
       n += ok.length;
     }
@@ -961,7 +1069,7 @@ if ('serviceWorker' in navigator) {
 }
 
 // для отладки из консоли
-window.qolday = { Model, Cam, Talk, Learn, Train, Acct, Cloud, features };
+window.qolday = { Model, Cam, Talk, Learn, Train, Acct, Cloud, features, features2, canon, cdist };
 
 /* ---------- старт ---------- */
 Model.load();

@@ -50,7 +50,7 @@ export const signOut = () => A.signOut(auth);
 
 // Образцы храним строкой: "x,y,z,...;x,y,z,..." (Firestore не умеет массивы в массивах)
 const pack = (feats) => feats.map((f) => f.map((v) => Math.round(v * 100) / 100).join(',')).join(';');
-const unpack = (s) => (s || '').split(';').map((r) => r.split(',').map(Number)).filter((a) => a.length === 63 && a.every(Number.isFinite));
+const unpack = (s) => (s || '').split(';').map((r) => r.split(',').map(Number)).filter((a) => (a.length === 63 || a.length === 129) && a.every(Number.isFinite));
 const toItem = (d) => ({ id: d.id, uid: d.get('uid'), label: d.get('label'), feats: unpack(d.get('data')) });
 
 // Одна запись = один документ. id создаётся сразу, поэтому работает и без сети (отправится позже).
