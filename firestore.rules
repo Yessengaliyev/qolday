@@ -1,0 +1,32 @@
+rules_version = '2';
+// Правила Firestore для Qolday (вставляются в Firebase Console → Firestore → Rules).
+// samples — общая база жестов: читать могут все, писать — только вошедшие и только от своего имени.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /samples/{id} {
+      allow read: if true;
+
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['uid', 'label', 'n', 'data', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.label is string
+        && request.resource.data.label.size() > 0
+        && request.resource.data.label.size() <= 24
+        && request.resource.data.n is int
+        && request.resource.data.n > 0
+        && request.resource.data.n <= 60
+        && request.resource.data.data is string
+        && request.resource.data.data.size() <= 30000
+        && request.resource.data.createdAt == request.time;
+
+      // удалять можно только свои записи; изменять нельзя
+      allow delete: if request.auth != null && resource.data.uid == request.auth.uid;
+      allow update: if false;
+    }
+
+    // всё остальное закрыто
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

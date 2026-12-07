@@ -216,6 +216,32 @@ select, input {
 .lt.has { background: rgba(74, 222, 128, .12); }
 .lt.has .n { color: var(--ok); }
 
+/* ---------- аккаунт ---------- */
+.acct-btn { min-width: 40px; height: 40px; border-radius: 999px; border: 1px solid var(--line); background: rgba(255,255,255,.06); color: var(--text); font: 600 14px var(--body); padding: 0 14px; cursor: pointer; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; }
+.acct-btn.in { width: 40px; padding: 0; background: var(--sky); color: #04222b; font: 800 17px var(--head); border-color: var(--sky); }
+.acct-btn img { width: 100%; height: 100%; object-fit: cover; }
+.modal { position: fixed; inset: 0; z-index: 55; background: rgba(4, 14, 20, .75); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: 16px; }
+.modal-card { position: relative; width: 100%; max-width: 420px; max-height: 92vh; overflow: auto; background: var(--card); border: 1px solid var(--line); border-radius: 22px; padding: 26px 22px 20px; display: flex; flex-direction: column; gap: 12px; }
+.modal-card h2 { font-size: 22px; margin: 0; word-break: break-word; }
+.modal-card p { margin: 0; }
+.modal-card #acctGuest, .modal-card #acctUser { display: flex; flex-direction: column; gap: 12px; }
+.modal-card #acctGuest[hidden], .modal-card #acctUser[hidden] { display: none !important; }
+.modal-x { position: absolute; right: 10px; top: 10px; width: 40px; height: 40px; border-radius: 50%; border: 0; background: rgba(255,255,255,.06); color: var(--text); font-size: 18px; cursor: pointer; }
+.btn-google { background: #fff; color: #1f1f1f; }
+.or { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
+.or::before, .or::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+.acct-form { display: flex; flex-direction: column; gap: 10px; }
+.acct-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.acct-links { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.link { background: none; border: 0; color: var(--sky); font: 500 14px var(--body); cursor: pointer; padding: 4px 0; text-align: left; }
+.acct-err { color: var(--coral); font-weight: 600; font-size: 14px; }
+.acct-err:empty { display: none; }
+.switch.big { font-size: 16px; color: var(--text); }
+#migrateBtn { display: block; text-align: center; }
+#trainAcct { margin-top: 12px; }
+.lt.com { background: rgba(46, 196, 220, .1); }
+.lt.com .n { color: var(--sky); }
+
 .toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 12px 20px; border-radius: 14px; font-weight: 600; z-index: 60; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
 
 /* ---------- мобильная версия ---------- */

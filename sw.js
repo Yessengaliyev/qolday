@@ -1,20 +1,22 @@
 // Qolday service worker: офлайн-режим.
 // Свои файлы — из сети, без сети из кэша; MediaPipe, модель и шрифты — кэш при первом скачивании.
 // При каждом обновлении сайта меняйте версию, иначе телефоны покажут старую копию
-const VERSION = 'qolday-v2';
+const VERSION = 'qolday-v3';
 const CORE = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './i18n.js',
+  './cloud.js',
+  './firebase-config.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/maskable-512.png',
   './icons/apple-touch-icon.png',
 ];
-const RUNTIME_HOSTS = ['cdn.jsdelivr.net', 'storage.googleapis.com', 'fonts.googleapis.com', 'fonts.gstatic.com'];
+const RUNTIME_HOSTS = ['cdn.jsdelivr.net', 'www.gstatic.com', 'storage.googleapis.com', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(CORE)).then(() => self.skipWaiting()));

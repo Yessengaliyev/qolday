@@ -1,6 +1,7 @@
 // Qolday — переводчик казахского жестового языка (PWA).
 // Камера → MediaPipe Hand Landmarker (21 точка) → признаки → kNN по записанным образцам.
 import { STRINGS, ALPHABET, PHRASES } from './i18n.js';
+import * as Cloud from './cloud.js';
 
 const MP_VER = '0.10.14';
 const MP_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VER}`;
@@ -27,6 +28,8 @@ function applyLang() {
   Phrases.render();
   Cam.refreshMsg();
   updateMicLabel();
+  Acct.render(); // applyLang вызывается только после объявления Acct (старт в конце файла)
+  Cloud.setLang(lang);
 }
 $$('.lang button').forEach((b) => b.addEventListener('click', () => {
   lang = b.dataset.lang;
@@ -62,23 +65,93 @@ if ('speechSynthesis' in window) speechSynthesis.getVoices();
 /* =========================================================
    Модель: образцы жестов + kNN
    ========================================================= */
+// Источники образцов:
+//  local  — гость: записи хранятся в этом браузере (localStorage)
+//  mine   — вошедший пользователь: его записи в облаке
+//  shared — общая база: записи всех пользователей из облака
 const Model = {
   KEY: 'qolday_dataset_v1',
-  data: {},          // label -> [[63 числа], ...]
+  PER_LABEL: 240,    // не больше образцов на жест (скорость распознавания)
+  local: {},         // label -> [[63 числа], ...]
+  mine: new Map(),   // docId -> {label, feats}
+  shared: new Map(), // docId -> {uid, label, feats}
+  user: null,
+  useShared: localStorage.getItem('qolday_use_shared') !== '0',
+  data: {},          // итоговая база для распознавания
   thr: 0.9,          // максимальное расстояние до ближайшего образца
   load() {
-    try { this.data = JSON.parse(localStorage.getItem(this.KEY)) || {}; } catch { this.data = {}; }
-    this.calibrate();
+    try { this.local = JSON.parse(localStorage.getItem(this.KEY)) || {}; } catch { this.local = {}; }
+    this.rebuild();
   },
-  save() {
-    localStorage.setItem(this.KEY, JSON.stringify(this.data));
+  saveLocal() { localStorage.setItem(this.KEY, JSON.stringify(this.local)); },
+  rebuild() {
+    const out = {};
+    const push = (l, f) => { (out[l] ||= []).push(...f); };
+    if (this.user) for (const d of this.mine.values()) push(d.label, d.feats);
+    else for (const [l, f] of Object.entries(this.local)) push(l, f);
+    if (this.useShared) {
+      for (const [id, d] of this.shared) {
+        if (this.mine.has(id) || (this.user && d.uid === this.user.uid)) continue;
+        push(d.label, d.feats);
+      }
+    }
+    for (const l in out) if (out[l].length > this.PER_LABEL) out[l] = out[l].slice(0, this.PER_LABEL);
+    this.data = out;
     this.calibrate();
   },
   labels() { return Object.keys(this.data).filter((k) => this.data[k].length); },
   count(l) { return (this.data[l] || []).length; },
-  total() { return this.labels().reduce((s, l) => s + this.count(l), 0); },
-  add(label, feats) { (this.data[label] ||= []).push(...feats); this.save(); },
-  remove(label) { delete this.data[label]; this.save(); },
+  // сколько образцов записал сам пользователь
+  myCount(l) {
+    if (!this.user) return (this.local[l] || []).length;
+    let n = 0;
+    for (const d of this.mine.values()) if (d.label === l) n += d.feats.length;
+    return n;
+  },
+  myTotal() {
+    if (!this.user) return Object.values(this.local).reduce((s, a) => s + a.length, 0);
+    let n = 0;
+    for (const d of this.mine.values()) n += d.feats.length;
+    return n;
+  },
+  // сколько образцов жеста от других людей
+  communityCount(l) {
+    let n = 0;
+    for (const [id, d] of this.shared) if (d.label === l && !this.mine.has(id) && d.uid !== this.user?.uid) n += d.feats.length;
+    return n;
+  },
+  myLabels() {
+    if (!this.user) return Object.keys(this.local).filter((l) => this.local[l].length);
+    return [...new Set([...this.mine.values()].map((d) => d.label))];
+  },
+  add(label, feats) {
+    if (this.user && Cloud.ready()) {
+      const id = Cloud.addSample(this.user.uid, label, feats);
+      this.mine.set(id, { label, feats });
+      this.shared.set(id, { uid: this.user.uid, label, feats });
+    } else {
+      (this.local[label] ||= []).push(...feats);
+      this.saveLocal();
+    }
+    this.rebuild();
+  },
+  async remove(label) {
+    if (this.user && Cloud.ready()) {
+      const ids = [...this.mine].filter(([, d]) => d.label === label).map(([id]) => id);
+      ids.forEach((id) => { this.mine.delete(id); this.shared.delete(id); });
+      this.rebuild();
+      await Cloud.deleteSamples(ids);
+    } else {
+      delete this.local[label];
+      this.saveLocal();
+      this.rebuild();
+    }
+  },
+  setShared(on) {
+    this.useShared = on;
+    localStorage.setItem('qolday_use_shared', on ? '1' : '0');
+    this.rebuild();
+  },
   ready() { return this.labels().length >= 1; },
   // порог по разбросу внутри классов: медиана расстояния до ближайшего соседа своего класса × 4
   calibrate() {
@@ -555,9 +628,10 @@ const Train = {
       box.innerHTML = '';
       for (const l of list) {
         const b = document.createElement('button');
-        const n = Model.count(l);
-        b.className = 'lt' + (l === this.sel ? ' sel' : '') + (n ? ' has' : '');
-        b.innerHTML = `<span></span><span class="n">${n || ''}</span>`;
+        const n = Model.myCount(l);
+        const c = Model.useShared ? Model.communityCount(l) : 0;
+        b.className = 'lt' + (l === this.sel ? ' sel' : '') + (n ? ' has' : c ? ' com' : '');
+        b.innerHTML = `<span></span><span class="n">${n || (c ? '★' : '')}</span>`;
         b.firstChild.textContent = l;
         b.onclick = () => { this.sel = l; this.render(); };
         box.append(b);
@@ -569,8 +643,11 @@ const Train = {
     const lab = $('#recLabel');
     lab.textContent = this.sel;
     lab.classList.toggle('small-word', this.sel.length > 2);
-    $('#recCount').textContent = Model.count(this.sel);
-    $('#totalCount').textContent = Model.total();
+    $('#recCount').textContent = Model.myCount(this.sel);
+    $('#comCount').textContent = Model.communityCount(this.sel);
+    $('#comRow').hidden = !Model.useShared;
+    $('#totalCount').textContent = Model.myTotal();
+    $('#trainAcct').hidden = !!Model.user;
   },
   async record() {
     if (this.recording) return;
@@ -595,9 +672,9 @@ const Train = {
       tick();
     });
     this.recording = false;
-    // не больше 45 кадров за запись, равномерно
+    // не больше 30 кадров за запись, равномерно
     const s = this.samples;
-    const step = Math.max(1, s.length / 45);
+    const step = Math.max(1, s.length / 30);
     const picked = [];
     for (let i = 0; i < s.length; i += step) picked.push(s[Math.floor(i)]);
     if (picked.length) {
@@ -615,10 +692,11 @@ const Train = {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 $('#recBtn').addEventListener('click', () => Train.record());
-$('#delBtn').addEventListener('click', () => {
-  if (!Model.count(Train.sel) || !confirm(t('tr.confirmDel'))) return;
-  Model.remove(Train.sel);
+$('#delBtn').addEventListener('click', async () => {
+  if (!Model.myCount(Train.sel) || !confirm(t('tr.confirmDel'))) return;
+  const p = Model.remove(Train.sel);
   Train.render();
+  try { await p; } catch (err) { toast(String(err.message || err)); }
 });
 $('#wordForm').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -631,7 +709,11 @@ $('#wordForm').addEventListener('submit', (e) => {
   Train.render();
 });
 $('#expBtn').addEventListener('click', () => {
-  const blob = new Blob([JSON.stringify({ app: 'qolday', v: 1, data: Model.data, words: Train.words() })], { type: 'application/json' });
+  // выгружаем только свои записи
+  const data = {};
+  if (Model.user) for (const d of Model.mine.values()) (data[d.label] ||= []).push(...d.feats);
+  else Object.assign(data, Model.local);
+  const blob = new Blob([JSON.stringify({ app: 'qolday', v: 1, data, words: Train.words() })], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `qolday-dataset-${new Date().toISOString().slice(0, 10)}.json`;
@@ -647,12 +729,11 @@ $('#impFile').addEventListener('change', async (e) => {
     let n = 0;
     for (const [l, arr] of Object.entries(data)) {
       if (!Array.isArray(arr)) continue;
-      const ok = arr.filter((x) => Array.isArray(x) && x.length === 63);
-      (Model.data[l] ||= []).push(...ok);
+      const ok = arr.filter((x) => Array.isArray(x) && x.length === 63 && x.every(Number.isFinite));
+      for (let i = 0; i < ok.length; i += 30) Model.add(l.slice(0, 24), ok.slice(i, i + 30));
       n += ok.length;
     }
     if (Array.isArray(j.words)) Train.saveWords([...new Set([...Train.words(), ...j.words])]);
-    Model.save();
     Train.render();
     toast(`${t('tr.imported')}: ${n}`);
   } catch (err) {
@@ -660,6 +741,138 @@ $('#impFile').addEventListener('change', async (e) => {
   }
   e.target.value = '';
 });
+
+/* =========================================================
+   Аккаунт и общая база
+   ========================================================= */
+const Acct = {
+  mode: 'signin', // signin | signup
+  cloudOk: false,
+  open() { this.render(); $('#acct').hidden = false; },
+  close() { $('#acct').hidden = true; $('#acctErr').textContent = ''; },
+  err(e) {
+    const code = e?.code || '';
+    const key = {
+      'auth/invalid-credential': 'err.cred', 'auth/wrong-password': 'err.cred', 'auth/user-not-found': 'err.cred',
+      'auth/invalid-login-credentials': 'err.cred', 'auth/email-already-in-use': 'err.exists',
+      'auth/weak-password': 'err.weak', 'auth/invalid-email': 'err.email', 'auth/missing-password': 'err.weak',
+      'auth/popup-closed-by-user': 'err.popup', 'auth/network-request-failed': 'err.net',
+      'auth/too-many-requests': 'err.many',
+    }[code];
+    $('#acctErr').textContent = key ? t(key) : `${t('err.other')} ${code || e?.message || ''}`;
+  },
+  render() {
+    const u = Model.user;
+    $('#acctGuest').hidden = !!u;
+    $('#acctUser').hidden = !u;
+    $('#acctOffline').hidden = this.cloudOk;
+    const btn = $('#acctBtn');
+    if (u) {
+      const name = u.displayName || u.email || '';
+      btn.innerHTML = '';
+      btn.classList.add('in');
+      if (u.photoURL) { const i = new Image(); i.src = u.photoURL; i.alt = ''; i.referrerPolicy = 'no-referrer'; btn.append(i); }
+      else btn.textContent = (name[0] || '?').toUpperCase();
+      btn.setAttribute('aria-label', name);
+      $('#acctName').textContent = u.displayName || '';
+      $('#acctEmail').textContent = u.email || '';
+      $('#sharedChk').checked = Model.useShared;
+      const localN = Object.values(Model.local).reduce((s, a) => s + a.length, 0);
+      $('#migrateBtn').hidden = !localN;
+      $('#migrateN').textContent = localN;
+      $('#myTotal').textContent = Model.myTotal();
+    } else {
+      btn.classList.remove('in');
+      btn.textContent = t('acct.login');
+      btn.setAttribute('aria-label', t('acct.login'));
+      const up = this.mode === 'signup';
+      $('#nameRow').hidden = !up;
+      $('#acctSubmit').textContent = t(up ? 'acct.signup' : 'acct.signin');
+      $('#acctSwitch').textContent = t(up ? 'acct.toSignin' : 'acct.toSignup');
+      $('#acctPass').autocomplete = up ? 'new-password' : 'current-password';
+    }
+    $('#sharedInfo').textContent = `${t('acct.sharedN')}: ${[...Model.shared.values()].reduce((s, d) => s + d.feats.length, 0)}`;
+  },
+  async onUser(u) {
+    Model.user = u;
+    Model.mine = new Map();
+    if (u) {
+      try {
+        for (const d of await Cloud.loadMine(u.uid)) Model.mine.set(d.id, { label: d.label, feats: d.feats });
+      } catch (e) { console.error(e); }
+      this.close();
+    }
+    Model.rebuild();
+    this.render();
+    refreshView();
+  },
+  async loadShared() {
+    try {
+      Model.shared = new Map((await Cloud.loadShared()).map((d) => [d.id, d]));
+      Model.rebuild();
+      this.render();
+      refreshView();
+    } catch (e) { console.error('shared', e); }
+  },
+  async migrate() {
+    const local = Model.local;
+    let n = 0;
+    for (const [l, arr] of Object.entries(local)) {
+      for (let i = 0; i < arr.length; i += 30) {
+        const chunk = arr.slice(i, i + 30);
+        const id = Cloud.addSample(Model.user.uid, l, chunk);
+        Model.mine.set(id, { label: l, feats: chunk });
+        Model.shared.set(id, { uid: Model.user.uid, label: l, feats: chunk });
+        n += chunk.length;
+      }
+    }
+    Model.local = {};
+    Model.saveLocal();
+    Model.rebuild();
+    this.render();
+    refreshView();
+    toast(`${t('acct.migrated')}: ${n}`);
+  },
+};
+
+$('#acctBtn').addEventListener('click', () => Acct.open());
+$('#acctClose').addEventListener('click', () => Acct.close());
+$('#acct').addEventListener('click', (e) => { if (e.target.id === 'acct') Acct.close(); });
+$('#trainAcct button').addEventListener('click', () => Acct.open());
+$('#acctSwitch').addEventListener('click', () => { Acct.mode = Acct.mode === 'signin' ? 'signup' : 'signin'; $('#acctErr').textContent = ''; Acct.render(); });
+$('#googleBtn').addEventListener('click', async () => {
+  if (!Cloud.ready()) return Acct.err({ code: 'auth/network-request-failed' });
+  try { await Cloud.signInGoogle(); } catch (e) { Acct.err(e); }
+});
+$('#acctForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!Cloud.ready()) return Acct.err({ code: 'auth/network-request-failed' });
+  const email = $('#acctEmailIn').value.trim(), pass = $('#acctPass').value;
+  const btn = $('#acctSubmit');
+  btn.disabled = true;
+  try {
+    if (Acct.mode === 'signup') await Cloud.signUpEmail($('#acctNameIn').value.trim(), email, pass);
+    else await Cloud.signInEmail(email, pass);
+    $('#acctPass').value = '';
+  } catch (err) { Acct.err(err); }
+  btn.disabled = false;
+});
+$('#forgotBtn').addEventListener('click', async () => {
+  const email = $('#acctEmailIn').value.trim();
+  if (!email) return Acct.err({ code: 'auth/invalid-email' });
+  try { await Cloud.resetPassword(email); $('#acctErr').textContent = t('acct.resetSent'); } catch (e) { Acct.err(e); }
+});
+$('#logoutBtn').addEventListener('click', async () => { await Cloud.signOut(); Acct.close(); toast(t('acct.bye')); });
+$('#sharedChk').addEventListener('change', (e) => { Model.setShared(e.target.checked); Acct.render(); refreshView(); });
+$('#migrateBtn').addEventListener('click', () => Acct.migrate());
+
+// перерисовать открытый раздел после загрузки данных из облака
+function refreshView() {
+  const v = $$('.view').find((x) => !x.hidden)?.dataset.view;
+  if (v === 'train') Train.render();
+  if (v === 'talk') $('.panel-signer .model-warn').hidden = Model.ready();
+  if (v === 'learn') { $('#learnWarn').hidden = Learn.pool().length >= 2; if (!Learn.target) Learn.next(); }
+}
 
 /* =========================================================
    Навигация
@@ -706,12 +919,17 @@ if ('serviceWorker' in navigator) {
 }
 
 // для отладки из консоли
-window.qolday = { Model, Cam, Talk, Learn, Train, features };
+window.qolday = { Model, Cam, Talk, Learn, Train, Acct, Cloud, features };
 
 /* ---------- старт ---------- */
 Model.load();
 Cam.init();
 applyLang();
 route();
+Acct.render();
+// облако: аккаунт и общая база (без интернета — гостевой режим)
+Cloud.init((u) => Acct.onUser(u))
+  .then(() => { Acct.cloudOk = true; Cloud.setLang(lang); Acct.render(); return Acct.loadShared(); })
+  .catch((e) => { console.warn('cloud offline', e); Acct.render(); });
 // модель MediaPipe начинаем качать заранее, чтобы камера включалась быстро
 if (Model.ready()) setTimeout(() => Cam.loadModel().catch(() => {}), 1500);
