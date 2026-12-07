@@ -91,8 +91,12 @@ const Model = {
     }
     for (const l in out) if (out[l].length > this.PER_LABEL) out[l] = out[l].slice(0, this.PER_LABEL);
     this.data = out;
+    // признаки «в координатах ладони» считаем один раз для всех образцов
+    this.index = [];
+    for (const [l, arr] of Object.entries(out)) for (const f of arr) this.index.push({ l, c: canon(f) });
     this.calibrate();
   },
+  index: [],         // [{l: метка, c: признаки ладони}]
   labels() { return Object.keys(this.data).filter((k) => this.data[k].length); },
   count(l) { return (this.data[l] || []).length; },
   // сколько образцов записал сам пользователь
@@ -150,22 +154,24 @@ const Model = {
   // порог по разбросу внутри классов: медиана расстояния до ближайшего соседа своего класса × 4
   calibrate() {
     const d = [];
-    for (const l of this.labels()) {
-      const s = this.data[l];
+    const byLabel = {};
+    for (const s of this.index) (byLabel[s.l] ||= []).push(s.c);
+    for (const s of Object.values(byLabel)) {
       for (let i = 0; i < s.length; i += 3) {
         let best = Infinity;
-        for (let j = 0; j < s.length; j++) if (j !== i) best = Math.min(best, dist(s[i], s[j]));
+        for (let j = 0; j < s.length; j++) if (j !== i) best = Math.min(best, cdist(s[i], s[j]));
         if (best < Infinity) d.push(best);
       }
     }
-    if (d.length < 5) { this.thr = 0.9; return; }
+    if (d.length < 5) { this.thr = 0.7; return; }
     d.sort((a, b) => a - b);
-    this.thr = Math.min(1.4, Math.max(0.35, d[Math.floor(d.length / 2)] * 4));
+    this.thr = Math.min(1.2, Math.max(0.35, d[Math.floor(d.length / 2)] * 4));
   },
   predict(f) {
-    const all = [];
-    for (const l of this.labels()) for (const s of this.data[l]) all.push([dist(f, s), l]);
-    if (!all.length) return null;
+    if (!this.index.length) return null;
+    const c = canon(f), cm = mirrorCanon(c);
+    // левая/правая рука: MediaPipe у края кадра может их перепутать — берём лучший из двух вариантов
+    const all = this.index.map((s) => [Math.min(cdist(c, s.c), cdist(cm, s.c)), s.l]);
     all.sort((a, b) => a[0] - b[0]);
     if (all[0][0] > this.thr) return { label: null, conf: 0 };
     const k = Math.min(7, all.length);
@@ -185,22 +191,59 @@ const Model = {
     if (!s?.length) return null;
     let best = s[0], bestD = Infinity;
     const step = Math.max(1, Math.floor(s.length / 30));
+    const cs = s.map(canon);
     for (let i = 0; i < s.length; i += step) {
       let sum = 0;
-      for (let j = 0; j < s.length; j += step) sum += dist(s[i], s[j]);
+      for (let j = 0; j < s.length; j += step) sum += cdist(cs[i], cs[j]);
       if (sum < bestD) { bestD = sum; best = s[i]; }
     }
     return best;
   },
 };
 
-function dist(a, b) {
-  let s = 0;
-  for (let i = 0; i < a.length; i++) {
-    const w = i % 3 === 2 ? 0.5 : 1; // глубина (z) у MediaPipe шумная — вес меньше
-    const d = (a[i] - b[i]) * w;
-    s += d * d;
+/* Признаки «в координатах ладони».
+   Оси строятся по самой руке: Y — от запястья к основанию среднего пальца, X — от указательного к мизинцу,
+   Z — перпендикуляр к ладони. Поэтому не важно, где рука в кадре, насколько она наклонена, повёрнута
+   и как далеко от камеры: сравнивается только форма кисти. Дополнительно 2 числа — куда смотрят пальцы
+   на экране (вверх / вбок / вниз), с малым весом: этим отличаются некоторые буквы. */
+const ZW = 0.5;  // глубина у MediaPipe шумная — вес меньше
+const OW = 0.35; // вес направления пальцев на экране
+function canon(f) {
+  const o = [f[0], f[1], f[2]];
+  const sub = (i) => [f[i * 3] - o[0], f[i * 3 + 1] - o[1], f[i * 3 + 2] - o[2]];
+  const dot = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  const yv = sub(9);
+  const s = Math.hypot(yv[0], yv[1], yv[2]) || 1;
+  const y = [yv[0] / s, yv[1] / s, yv[2] / s];
+  const a = sub(5), b = sub(17);
+  let x = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const k = dot(x, y);
+  x = [x[0] - k * y[0], x[1] - k * y[1], x[2] - k * y[2]];
+  const xl = Math.hypot(x[0], x[1], x[2]) || 1;
+  x = [x[0] / xl, x[1] / xl, x[2] / xl];
+  const z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+  const out = new Float32Array(65);
+  for (let i = 0; i < 21; i++) {
+    const v = sub(i);
+    out[i * 3] = dot(v, x) / s;
+    out[i * 3 + 1] = dot(v, y) / s;
+    out[i * 3 + 2] = (dot(v, z) / s) * ZW;
   }
+  const l2 = Math.hypot(yv[0], yv[1]) || 1;
+  out[63] = (yv[0] / l2) * OW;
+  out[64] = (yv[1] / l2) * OW;
+  return out;
+}
+// та же рука в зеркале (левая ↔ правая): глубина относительно ладони и направление по X меняют знак
+function mirrorCanon(c) {
+  const m = Float32Array.from(c);
+  for (let i = 2; i < 63; i += 3) m[i] = -m[i];
+  m[63] = -m[63];
+  return m;
+}
+function cdist(a, b) {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; }
   return Math.sqrt(s);
 }
 
