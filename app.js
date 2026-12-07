@@ -94,9 +94,16 @@ const Model = {
     // признаки «в координатах ладони» считаем один раз для всех образцов
     this.index = [];
     for (const [l, arr] of Object.entries(out)) for (const f of arr) this.index.push({ l, c: canon(f) });
+    // для одной руки — плоский массив чисел: так поиск в разы быстрее (важно для телефона)
+    const one = this.index.filter((s) => s.c.n === 1);
+    this.flat = new Float32Array(one.length * HAND_D);
+    this.flatL = one.map((s) => s.l);
+    one.forEach((s, i) => this.flat.set(s.c.h[0], i * HAND_D));
+    this.has2 = this.index.some((s) => s.c.n === 2);
     this.calibrate();
   },
   index: [],         // [{l: метка, c: признаки ладони}]
+  flat: new Float32Array(0), flatL: [], has2: false,
   labels() { return Object.keys(this.data).filter((k) => this.data[k].length); },
   count(l) { return (this.data[l] || []).length; },
   // сколько образцов записал сам пользователь
@@ -172,8 +179,8 @@ const Model = {
   // заметно ближе любого другого: так жест узнаётся, даже если сделан примерно.
   predict(f) {
     const c = canon(f);
-    const all = [];
-    for (const s of this.index) if (s.c.n === c.n) all.push([cdist(c, s.c), s.l]);
+    const all = c.n === 1 ? this.nearest1(c) : [];
+    if (c.n === 2) for (const s of this.index) if (s.c.n === 2) all.push([cdist(c, s.c), s.l]);
     if (!all.length) return null;
     all.sort((a, b) => a[0] - b[0]);
     const d1 = all[0][0];
@@ -193,6 +200,32 @@ const Model = {
     const sum = ranked.reduce((s, x) => s + x[1], 0);
     const conf = ranked[0][1] / sum;
     return conf >= 0.5 ? { label: ranked[0][0], conf, d: d1 / this.thr } : { ...no, conf };
+  },
+  // одна рука: 8 ближайших образцов + ближайший образец каждого другого жеста, без лишних массивов
+  nearest1(c) {
+    const q = c.h[0], qm = c.m[0], M = this.flat, L = this.flatL, D = HAND_D;
+    const K = 8, top = [];
+    const bestBy = new Map();
+    for (let i = 0, o = 0; i < L.length; i++, o += D) {
+      let a = 0, b = 0;
+      for (let j = 0; j < D; j++) {
+        const v = M[o + j];
+        const x = q[j] - v, y = qm[j] - v;
+        a += x * x; b += y * y;
+      }
+      const d = Math.sqrt(a < b ? a : b), l = L[i];
+      const pb = bestBy.get(l);
+      if (pb === undefined || d < pb) bestBy.set(l, d);
+      if (top.length < K || d < top[top.length - 1][0]) {
+        let k = top.length < K ? top.length : K - 1;
+        while (k > 0 && top[k - 1][0] > d) { top[k] = top[k - 1]; k--; }
+        top[k] = [d, l];
+      }
+    }
+    // добавляем лучших представителей остальных жестов — нужно для сравнения «насколько ближе других»
+    const inTop = new Set(top.map((x) => x[1]));
+    for (const [l, d] of bestBy) if (!inTop.has(l)) top.push([d, l]);
+    return top;
   },
   // несколько вариантов кадра: первый — обе руки вместе, дальше — каждая рука отдельно.
   // Если жест из двух рук узнан уверенно — он главнее (руки двуручного жеста сами по себе часто похожи на буквы).
@@ -352,7 +385,7 @@ const BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [
 const Cam = {
   stage: null, video: null, canvas: null, ctx: null, stream: null,
   landmarker: null, loading: null, running: false, facing: 'user',
-  onFrame: null, lastT: -1, msgKey: 'cam.start', buf: [],
+  onFrame: null, lastT: -1, msgKey: 'cam.start', buf: [], where: '', nHands: 2, switching: false,
 
   init() {
     const node = $('#camTpl').content.firstElementChild.cloneNode(true);
@@ -367,6 +400,7 @@ const Cam = {
     });
   },
   attach(slot, onFrame) {
+    this.where = slot.dataset.slot;
     slot.appendChild(this.stage);
     this.onFrame = onFrame;
     this.buf = [];
@@ -390,7 +424,7 @@ const Cam = {
         const fs = await FilesetResolver.forVisionTasks(`${MP_URL}/wasm`);
         const opts = (delegate) => ({
           baseOptions: { modelAssetPath: MODEL_URL, delegate },
-          runningMode: 'VIDEO', numHands: 2,
+          runningMode: 'VIDEO', numHands: 2, // потом меняется в loop()
           minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
         });
         try { this.landmarker = await HandLandmarker.createFromOptions(fs, opts('GPU')); }
@@ -437,6 +471,14 @@ const Cam = {
     if (v.readyState < 2 || v.currentTime === this.lastT) return;
     this.lastT = v.currentTime;
     if (this.canvas.width !== v.videoWidth) { this.canvas.width = v.videoWidth; this.canvas.height = v.videoHeight; }
+    // Поиск второй руки замедляет камеру (MediaPipe ищет её в каждом кадре).
+    // Поэтому 2 руки ищем в «Жест базасы» и там, где в базе есть жесты двумя руками.
+    const want = this.where === 'train' || Model.has2 ? 2 : 1;
+    if (want !== this.nHands && !this.switching) {
+      this.switching = true;
+      this.landmarker.setOptions({ numHands: want }).then(() => { this.nHands = want; }).catch(() => {}).finally(() => { this.switching = false; });
+    }
+    if (this.switching) return;
     const res = this.landmarker.detectForVideo(v, performance.now());
     const hands = (res.landmarks || []).map((lm, i) => ({ lm, hd: res.handedness?.[i]?.[0]?.categoryName }));
     hands.sort((a, b) => a.lm[0].x - b.lm[0].x); // слева направо по кадру
@@ -502,7 +544,8 @@ function applyLangTo(root) {
    Разговор
    ========================================================= */
 const Talk = {
-  text: '', HOLD: 350, stable: null, since: 0, committed: null, lastHand: 0, spaced: true,
+  text: '', HOLD: 350, stable: null, since: 0, committed: null, lastHand: 0, lastSeen: 0, spaced: true,
+  GAP: 300, // столько мс жест должен пропасть, чтобы ту же букву можно было написать ещё раз
   enter() {
     Cam.attach($('[data-slot="talk"]'), (f) => this.frame(f));
     $('.panel-signer .model-warn').hidden = Model.ready();
@@ -516,18 +559,26 @@ const Talk = {
         this.spaced = true;
         this.render();
       }
-      this.stable = null; this.committed = null;
+      // камера на миг потеряла руку — это не повод писать ту же букву ещё раз
+      this.stable = null;
+      if (now - this.lastSeen > this.GAP) this.committed = null;
       Cam.showPred(null, 0, true);
       return;
     }
     this.lastHand = now;
     if (f.label !== this.stable) { this.stable = f.label; this.since = now; }
-    if (!f.label) { this.committed = null; Cam.showPred(null, 0, false); return; }
+    if (!f.label) {
+      if (now - this.lastSeen > this.GAP) this.committed = null;
+      Cam.showPred(null, 0, false);
+      return;
+    }
+    if (f.label === this.committed) this.lastSeen = now;
     const prog = f.label === this.committed ? 1 : (now - this.since) / this.HOLD;
     Cam.showPred(f.label, prog);
     if (f.label !== this.committed && prog >= 1) {
       this.commit(f.label);
       this.committed = f.label;
+      this.lastSeen = now;
     }
   },
   commit(label) {
